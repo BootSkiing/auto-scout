@@ -154,13 +154,22 @@ port_scan:
   # masscan already proved are up. (top-ports values below are only used in the
   # no-masscan fallback.)
   nmap_top_ports: 1000
-  nmap_options: "-sV --open --version-intensity 7"
+  # --host-timeout bounds how long any single host may take, so one slow or
+  # filtered host can't consume the whole batch budget -- this is what keeps a
+  # batch finishing (and writing valid XML) within nmap_timeout. Hosts with many
+  # "open" ports are the main risk; 90s is ample for the common 80/443 host.
+  nmap_options: "-sV --open --version-intensity 7 --host-timeout 90s"
   nmap_timing: "-T4"
   nmap_max_parallelism: 50
   # Service scan is sharded into batches so one stuck batch can't kill the whole
   # scan. nmap_timeout is the per-batch timeout (seconds); a batch that exceeds
-  # it is skipped and the rest continue.
-  nmap_batch_size: 1000
+  # it is skipped and the rest continue. Keep batch_size well below the largest
+  # port-set group (hosts are grouped by their exact open-port set, so the common
+  # {80,443} group can be large): a smaller batch shards that group so a timeout
+  # costs one shard, not every host in the group. With --host-timeout bounding
+  # each host and max-parallelism hosts running at once, a 256-host batch stays
+  # far under nmap_timeout.
+  nmap_batch_size: 256
   nmap_timeout: 3600
 
 web_analysis:
