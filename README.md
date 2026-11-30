@@ -145,6 +145,8 @@ Runs BBOT subdomain enumeration against every domain in `domains_final.txt`, in 
 Re-running clears stale nmap artifacts but reuses a completed masscan sweep and its resolution map (`reuse_masscan`), so a run that died in the nmap phase resumes without repeating the hours-long scan; `--force` forces a clean slate. If masscan is unavailable, nmap does discovery itself (slower).
 **Output:** `port_scan_results.xlsx` + the JSON/text artifacts above.
 
+**UDP scanning (opt-in).** Set `port_scan.scan_udp: true` to add a **separate** masscan sweep over a curated `udp_ports` list (never the full 65k range — UDP is slow, ICMP-rate-limited, and heavily edge-filtered, so a wide sweep is mostly `open|filtered` noise). It reuses the same resolution gate (no second DNS pass) and runs the same masscan→nmap→Excel flow with its own rate (`masscan_udp_rate`) and nmap options (`nmap_udp_options`, `-sU`), compiling to its **own** workbook `udp_scan_results.xlsx` — the TCP report is left untouched, and its sweep (`masscan_udp_output.json`) is reused on re-run just like the TCP one. Caveats: a service whose probe payload masscan/nmap lack is silently missed (no-open-UDP ≠ no-UDP-services), and the UDP nmap scan (`-sU`) needs raw sockets, so it runs under passwordless sudo (`sudo -n nmap`) — the TCP `-sV` scan does not.
+
 ### Stage 8: Web Analysis (`s8_web`)
 Screenshots every HTTP service nmap identified (by service/product, any port) with gowitness; a fallback port list covers open ports nmap couldn't fingerprint.
 **Output:** `gowitness.sqlite3`, `screenshots/`. Browse with:
@@ -174,6 +176,6 @@ gunzip rdns.parquet.gz
 ## Gotchas
 
 - **No proxychains / SOCKS / HTTP proxies** masscan, nmap SYN scans, and `dig` use raw sockets/UDP that bypass application-layer proxies — your traffic leaks around them silently. To scan from a non-residential IP: run on a cloud VPS directly, or route everything through a WireGuard tunnel (network-layer, so it catches raw sockets).
-- **masscan needs passwordless sudo** It's run as `sudo -n masscan`, again because of raw sockets. You'll need to adjust the sudo permissions on this binary for a fully hands-off run.
+- **masscan needs passwordless sudo** It's run as `sudo -n masscan`, again because of raw sockets. You'll need to adjust the sudo permissions on this binary for a fully hands-off run. If you enable UDP scanning (`port_scan.scan_udp`), the UDP service scan is run as `sudo -n nmap` (the `-sU` scan needs raw sockets too), so grant `nmap` the same passwordless-sudo treatment; the default TCP `-sV` scan runs unprivileged and needs no sudo.
 - **Disable Linux Kernel RST Packets** Consider configuring the `masscan_source_port` parameter and adding an iptables RST-drop rule so the kernel doesn't automatically reset masscan's probes.
 - **Scanning from EC2** Keep an eye on cloud resources, specifically **ENA packets-per-second allowance** and **security-group connection tracking** — start `masscan_rate` conservatively and watch the ENA CloudWatch `*_allowance_exceeded` counters. Make scan flows *untracked* (an all-traffic `0.0.0.0/0` Security Group rule in both directions) to dodge conntrack drops

@@ -61,6 +61,38 @@ def test_masscan_port_args_by_mode():
     assert top == ["--top-ports=1000"] and label == "top-1000"
 
 
+def test_parse_masscan_proto_selects_udp():
+    # Same mixed-proto file: proto="udp" keeps only the udp record, and the
+    # default (tcp) keeps only the tcp ones -- the two sweeps never cross over.
+    f = _write("mixed.json", (
+        '[\n'
+        '{ "ip": "1.1.1.1", "ports": [ {"port": 443, "proto": "tcp", "status": "open"} ] }\n,\n'
+        '{ "ip": "3.3.3.3", "ports": [ {"port": 53, "proto": "udp", "status": "open"} ] }\n,\n'
+        '{ "ip": "3.3.3.3", "ports": [ {"port": 161, "proto": "udp", "status": "open"} ] }\n'
+        ']'
+    ))
+    assert s7._parse_masscan(f, _LOG, proto="udp") == {"3.3.3.3": [53, 161]}
+    assert s7._parse_masscan(f, _LOG) == {"1.1.1.1": [443]}
+
+
+def test_masscan_udp_port_args_uses_curated_list():
+    # Default: the curated DEFAULT_UDP_PORTS, U:-prefixed, never a range.
+    args, label = s7._masscan_udp_port_args({"port_scan": {}})
+    expected = ",".join(f"U:{p}" for p in s7.DEFAULT_UDP_PORTS)
+    assert args == ["-p", expected] and label == f"udp-{len(s7.DEFAULT_UDP_PORTS)}"
+    assert "1-65535" not in expected  # curated, not a sweep
+    # Override from config.
+    args, label = s7._masscan_udp_port_args({"port_scan": {"udp_ports": [53, 161]}})
+    assert args == ["-p", "U:53,U:161"] and label == "udp-2"
+
+
+def test_udp_ports_default_and_override():
+    assert s7._udp_ports({"port_scan": {}}) == s7.DEFAULT_UDP_PORTS
+    assert s7._udp_ports({"port_scan": {"udp_ports": [123, 500]}}) == [123, 500]
+    # Strings coerce to ints (YAML quirks / hand edits).
+    assert s7._udp_ports({"port_scan": {"udp_ports": ["53", "161"]}}) == [53, 161]
+
+
 _ONE_HOST = '[{"ip":"1.1.1.1","ports":[{"port":443,"proto":"tcp","status":"open"}]}]'
 
 

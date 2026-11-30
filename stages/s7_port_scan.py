@@ -146,6 +146,15 @@ def _reuse_resolution(stage_dir: Path, scan_config: dict, logger) -> "dict[str, 
     return cached
 
 
+# Curated high-signal UDP ports: the ports masscan ships payloads for and that
+# reveal real external services. Used when port_scan.udp_ports is unset. UDP is
+# never swept as a range -- see _masscan_udp_port_args.
+DEFAULT_UDP_PORTS = [
+    53, 67, 69, 111, 123, 137, 138, 161, 500, 514,
+    520, 623, 1434, 1900, 4500, 5060, 5353, 11211,
+]
+
+
 def _masscan_port_args(config: dict) -> tuple[list[str], str]:
     """masscan's port-selection args + a short label, per scan_mode.
 
@@ -159,8 +168,29 @@ def _masscan_port_args(config: dict) -> tuple[list[str], str]:
     return ["-p", "1-65535"], "all-65535"
 
 
-def _parse_masscan(output_file: str, logger) -> dict[str, list[int]]:
-    """Parse masscan -oJ into {ip: [open tcp ports]} (sorted). {} on any error."""
+def _udp_ports(config: dict) -> list[int]:
+    """The curated UDP port list from config (port_scan.udp_ports), or the
+    default. An explicit list by design -- UDP is never swept as a range."""
+    ports = config.get("port_scan", {}).get("udp_ports") or DEFAULT_UDP_PORTS
+    return [int(p) for p in ports]
+
+
+def _masscan_udp_port_args(config: dict) -> tuple[list[str], str]:
+    """masscan's UDP port-selection args + a short label. Always the curated
+    list (U:53,U:123,...), never a range: a full UDP sweep is slow, ICMP-rate-
+    limited, and mostly open|filtered noise."""
+    ports = _udp_ports(config)
+    spec = ",".join(f"U:{p}" for p in ports)
+    return ["-p", spec], f"udp-{len(ports)}"
+
+
+def _parse_masscan(output_file: str, logger, proto: str = "tcp") -> dict[str, list[int]]:
+    """Parse masscan -oJ into {ip: [open ports]} (sorted) for the given proto.
+
+    Only ports whose masscan record matches `proto` ("tcp"/"udp") are kept, so a
+    mixed-proto output file (should one ever occur) parses cleanly per protocol
+    and the TCP and UDP sweeps never cross-contaminate. {} on any error.
+    """
     ip_ports: dict[str, set[int]] = {}
     try:
         with open(output_file) as f:
@@ -186,7 +216,7 @@ def _parse_masscan(output_file: str, logger) -> dict[str, list[int]]:
         if not ip:
             continue
         for p in entry.get("ports", []):
-            if p.get("status") == "open" and p.get("proto") == "tcp":
+            if p.get("status") == "open" and p.get("proto") == proto:
                 try:
                     ip_ports.setdefault(ip, set()).add(int(p["port"]))
                 except (KeyError, ValueError):
@@ -209,7 +239,7 @@ def _mark_masscan_done(output_file: str) -> None:
         pass
 
 
-def _reuse_masscan(output_file: str, scan_config: dict, logger) -> "dict[str, list[int]] | None":
+def _reuse_masscan(output_file: str, scan_config: dict, logger, proto: str = "tcp") -> "dict[str, list[int]] | None":
     """Return cached masscan results when a prior sweep completed, else None.
 
     Lets a re-run that failed in a later phase (e.g. the nmap service scan) skip
@@ -225,7 +255,7 @@ def _reuse_masscan(output_file: str, scan_config: dict, logger) -> "dict[str, li
     out = Path(output_file)
     if not (out.exists() and _masscan_done_marker(output_file).exists()):
         return None
-    cached = _parse_masscan(output_file, logger)
+    cached = _parse_masscan(output_file, logger, proto=proto)
     if not cached:
         return None
     total = sum(len(v) for v in cached.values())
@@ -237,8 +267,8 @@ def _reuse_masscan(output_file: str, scan_config: dict, logger) -> "dict[str, li
     return cached
 
 
-def _run_masscan(targets_file: str, output_file: str, config: dict, logger) -> "dict[str, list[int]] | None":
-    """Run masscan; return {ip: [open ports]}.
+def _run_masscan(targets_file: str, output_file: str, config: dict, logger, protocol: str = "tcp") -> "dict[str, list[int]] | None":
+    """Run masscan for `protocol` ("tcp"/"udp"); return {ip: [open ports]}.
 
     masscan's own open-port results ARE the host discovery -- a host appears iff
     it has an open port, so there is no separate liveness step to miss a
@@ -248,25 +278,38 @@ def _run_masscan(targets_file: str, output_file: str, config: dict, logger) -> "
     interrupted multi-day scan is kept rather than discarded. A completed sweep
     from an earlier run is reused when present (see _reuse_masscan), so a re-run
     that failed later (e.g. in the nmap phase) skips the long scan.
+
+    The TCP and UDP sweeps are separate invocations with separate output files,
+    .done markers, rates, and timeouts, so each reuses/re-runs independently.
     """
     scan_config = config.get("port_scan", {})
-    rate = scan_config.get("masscan_rate", 40000)
+    is_udp = protocol == "udp"
     retries = scan_config.get("masscan_retries", 1)
-    mode = scan_config.get("scan_mode", "full")
-    # Optional fixed source port. When set, pair it with a firewall rule that
-    # drops inbound traffic to this port so the kernel never sees masscan's
-    # SYN-ACKs and never answers them with a RST (masscan captures them via pcap
-    # regardless). Leave unset to let masscan pick its own port.
+    # Optional fixed source port (TCP only). When set, pair it with a firewall
+    # rule that drops inbound traffic to this port so the kernel never sees
+    # masscan's SYN-ACKs and never answers them with a RST (masscan captures them
+    # via pcap regardless). Leave unset to let masscan pick its own port.
     source_port = scan_config.get("masscan_source_port")
-    # A full scan runs for days -- default to no timeout there; top-ports keeps a
-    # bound. masscan_timeout in config overrides either (null = no timeout).
-    default_timeout = None if mode == "full" else 1800
-    timeout = scan_config.get("masscan_timeout", default_timeout)
+    if is_udp:
+        # UDP: curated list, lower rate (high UDP rates trigger ICMP-unreachable
+        # floods and provider drops), and a bounded timeout -- the list is small.
+        rate = scan_config.get("masscan_udp_rate", 5000)
+        port_args, label = _masscan_udp_port_args(config)
+        timeout = scan_config.get("masscan_udp_timeout", 1800)
+        mode = "udp"
+    else:
+        rate = scan_config.get("masscan_rate", 40000)
+        mode = scan_config.get("scan_mode", "full")
+        port_args, label = _masscan_port_args(config)
+        # A full scan runs for days -- default to no timeout there; top-ports
+        # keeps a bound. masscan_timeout overrides either (null = no timeout).
+        default_timeout = None if mode == "full" else 1800
+        timeout = scan_config.get("masscan_timeout", default_timeout)
 
     # Reuse a prior completed sweep instead of repeating the multi-hour scan
     # (checked before the masscan-availability test, so a re-run can finish the
     # nmap phase even on a box without masscan).
-    cached = _reuse_masscan(output_file, scan_config, logger)
+    cached = _reuse_masscan(output_file, scan_config, logger, proto=protocol)
     if cached is not None:
         return cached
 
@@ -279,7 +322,6 @@ def _run_masscan(targets_file: str, output_file: str, config: dict, logger) -> "
     _masscan_done_marker(output_file).unlink(missing_ok=True)
     Path(output_file).unlink(missing_ok=True)
 
-    port_args, label = _masscan_port_args(config)
     cmd = [
         "sudo", "-n", "masscan",
         "-iL", targets_file,
@@ -289,12 +331,12 @@ def _run_masscan(targets_file: str, output_file: str, config: dict, logger) -> "
         "-oJ", output_file,
         "--open",
     ]
-    if source_port:
+    if source_port and not is_udp:
         cmd.append(f"--source-port={source_port}")
 
     logger.info(
-        f"Running masscan (mode={mode}/{label}, rate={rate}, retries={retries}, "
-        f"source-port={source_port or 'auto'}, "
+        f"Running masscan ({protocol} mode={mode}/{label}, rate={rate}, "
+        f"retries={retries}, source-port={source_port or 'auto'}, "
         f"timeout={'none' if timeout is None else str(timeout) + 's'})..."
     )
     result = run_command(cmd, timeout=timeout, logger=logger)
@@ -308,7 +350,7 @@ def _run_masscan(targets_file: str, output_file: str, config: dict, logger) -> "
         if result.stderr:
             logger.warning(f"masscan stderr: {result.stderr[:500]}")
 
-    ip_ports = _parse_masscan(output_file, logger)
+    ip_ports = _parse_masscan(output_file, logger, proto=protocol)
 
     if not ip_ports:
         # Nothing parsed: treat a clean exit as "legitimately empty", a non-zero
@@ -326,7 +368,8 @@ def _run_masscan(targets_file: str, output_file: str, config: dict, logger) -> "
 
     total_ports = sum(len(v) for v in ip_ports.values())
     logger.info(
-        f"masscan found {len(ip_ports)} hosts with open ports ({total_ports} open ports total)"
+        f"masscan found {len(ip_ports)} hosts with open {protocol} ports "
+        f"({total_ports} open ports total)"
     )
     _mark_masscan_done(output_file)
     return ip_ports
@@ -379,6 +422,8 @@ def _run_nmap_jobs(
     config: dict,
     logger,
     known_up: bool,
+    protocol: str = "tcp",
+    out_prefix: str = "nmap",
 ):
     """Run nmap for a set of (targets, port_args) jobs and merge the XML.
 
@@ -388,15 +433,32 @@ def _run_nmap_jobs(
     have open ports; skipping it avoids dropping a host that ignores pings.
     Large jobs are sharded by nmap_batch_size so one stuck batch can't take the
     whole scan down (failed batches are logged, skipped, and the rest reported).
+
+    protocol ("tcp"/"udp") selects the nmap option string (nmap_options vs
+    nmap_udp_options) and whether the scan runs under sudo -- a UDP scan (-sU)
+    needs raw sockets, whereas the TCP service scan (connect/-sV) does not.
+    out_prefix namespaces every output file so the TCP and UDP runs don't
+    collide (nmap_results* vs nmap_udp_results*).
     """
     scan_config = config.get("port_scan", {})
-    options = scan_config.get(
-        "nmap_options", "-sV --open --version-intensity 7 --host-timeout 90s -n"
-    )
+    is_udp = protocol == "udp"
+    if is_udp:
+        options = scan_config.get(
+            "nmap_udp_options",
+            "-sU -sV --open --version-intensity 5 --host-timeout 120s -n",
+        )
+    else:
+        options = scan_config.get(
+            "nmap_options", "-sV --open --version-intensity 7 --host-timeout 90s -n"
+        )
     timing = scan_config.get("nmap_timing", "-T4")
     max_parallel = scan_config.get("nmap_max_parallelism", 50)
     batch_size = scan_config.get("nmap_batch_size", 256)
     batch_timeout = scan_config.get("nmap_timeout", 3600)
+
+    # -sU needs raw sockets -> run nmap under passwordless sudo (same setup
+    # masscan uses). The TCP -sV scan does not, so it stays unprivileged.
+    nmap_cmd = ["sudo", "-n", "nmap"] if is_udp else ["nmap"]
 
     base_args = options.split() + timing.split()
     if known_up:
@@ -415,21 +477,21 @@ def _run_nmap_jobs(
 
     total_targets = sum(len(t) for t, _ in jobs)
     logger.info(
-        f"Running nmap service scan: {total_targets} host(s) in {len(jobs)} "
-        f"port-set group(s) sharded into {len(batches)} batch(es) "
+        f"Running nmap {protocol} service scan: {total_targets} host(s) in "
+        f"{len(jobs)} port-set group(s) sharded into {len(batches)} batch(es) "
         f"(per-batch timeout {batch_timeout}s)"
     )
 
     batch_xmls: list[Path] = []
     for idx, (targets, port_args) in enumerate(batches, 1):
-        batch_file = output_dir / f"nmap_batch_{idx}.txt"
+        batch_file = output_dir / f"{out_prefix}_batch_{idx}.txt"
         write_lines(batch_file, targets)
-        xml_out = output_dir / f"nmap_results_{idx}.xml"
+        xml_out = output_dir / f"{out_prefix}_results_{idx}.xml"
 
-        cmd = ["nmap", "-iL", str(batch_file)] + base_args + port_args
+        cmd = nmap_cmd + ["-iL", str(batch_file)] + base_args + port_args
         cmd += ["-oX", str(xml_out),
-                "-oN", str(output_dir / f"nmap_results_{idx}.nmap"),
-                "-oG", str(output_dir / f"nmap_results_{idx}.gnmap")]
+                "-oN", str(output_dir / f"{out_prefix}_results_{idx}.nmap"),
+                "-oG", str(output_dir / f"{out_prefix}_results_{idx}.gnmap")]
 
         logger.info(f"nmap batch {idx}/{len(batches)} ({len(targets)} host(s))...")
         logger.debug(f"nmap command: {' '.join(cmd)}")
@@ -444,12 +506,13 @@ def _run_nmap_jobs(
 
     merged = _merge_nmap_xml(batch_xmls, logger)
     if merged is None:
-        logger.error("nmap produced no parseable output for any batch")
+        logger.error(f"nmap {protocol} scan produced no parseable output for any batch")
         return False
 
-    merged.write(str(output_dir / "nmap_results.xml"))
+    merged.write(str(output_dir / f"{out_prefix}_results.xml"))
     logger.info(
-        f"nmap scan completed ({len(batch_xmls)}/{len(batches)} batches produced output)"
+        f"nmap {protocol} scan completed "
+        f"({len(batch_xmls)}/{len(batches)} batches produced output)"
     )
     return True
 
@@ -569,11 +632,125 @@ def _nmap_xml_to_excel(xml_path: str, xlsx_path: str, ip_hostname_map: dict[str,
     logger.info(f"  Hosts: {hosts_up} up, Services: {total_ports} open ports")
 
 
+def _scan_protocol(
+    protocol: str,
+    targets_file: Path,
+    ip_to_hostnames: dict[str, list[str]],
+    resolved_ips: list[str],
+    cidr_ranges: list[str],
+    stage_dir: Path,
+    config: dict,
+    logger,
+) -> bool:
+    """Run one protocol's sweep (masscan) -> service scan (nmap) -> Excel.
+
+    TCP and UDP share the Phase-0 resolution gate (same targets_file and
+    ip_to_hostnames) but are otherwise independent: separate masscan output,
+    separate nmap outputs, and separate workbooks (port_scan_results.xlsx for
+    TCP, udp_scan_results.xlsx for UDP), so enabling UDP never touches the TCP
+    report. Returns False only on a real failure; a legitimately empty sweep
+    returns True (nothing to scan is not an error).
+    """
+    scan_cfg = config.get("port_scan", {})
+    is_udp = protocol == "udp"
+    tag = "udp" if is_udp else "tcp"
+    masscan_output = stage_dir / (f"masscan_{tag}_output.json" if is_udp else "masscan_output.json")
+    out_prefix = "nmap_udp" if is_udp else "nmap"
+    xlsx_file = stage_dir / ("udp_scan_results.xlsx" if is_udp else "port_scan_results.xlsx")
+
+    # Phase 1: masscan port sweep. Its open-ports-per-host IS the discovery --
+    # any host with an open port is found, so there is no separate liveness step
+    # that could miss a high-port-only host.
+    ip_ports = _run_masscan(str(targets_file), str(masscan_output), config, logger, protocol=protocol)
+
+    cap = int(scan_cfg.get("max_open_ports_per_host", 500))
+
+    if ip_ports is not None:
+        if not ip_ports:
+            logger.warning(f"No hosts with open {protocol} ports found")
+            return True
+
+        # Hosts reporting an implausible number of open ports are almost always a
+        # firewall/LB/tarpit faking open; feeding thousands of ports to nmap -sV
+        # would hang. Record and skip them for the service scan.
+        filtered = {ip: p for ip, p in ip_ports.items() if len(p) > cap}
+        scannable = {ip: p for ip, p in ip_ports.items() if len(p) <= cap}
+        if filtered:
+            save_json(stage_dir / f"filtered_hosts_{tag}.json",
+                      {ip: len(p) for ip, p in sorted(filtered.items())})
+            logger.warning(
+                f"{len(filtered)} {protocol} host(s) exceeded "
+                f"max_open_ports_per_host={cap} (likely filtered/all-open); "
+                f"skipped for service scan -- see filtered_hosts_{tag}.json"
+            )
+
+        save_json(stage_dir / f"masscan_{tag}_open_ports.json",
+                  dict(sorted(ip_ports.items())))
+        write_lines(stage_dir / f"masscan_{tag}_alive.txt", sorted(scannable.keys()))
+
+        # Group hosts by their exact open-port set, so each distinct set is one
+        # nmap job (the common {80,443} collapses to a single invocation) while
+        # each host is still probed only on the ports it actually has open. The
+        # representative hostname per IP lets nmap record the name natively; the
+        # full hostname list per IP stays in ip_hostname_map for the report.
+        groups: dict[tuple[int, ...], list[str]] = {}
+        named = 0
+        for ip, ports in scannable.items():
+            names = sorted(ip_to_hostnames.get(ip, []))
+            if names:
+                named += 1
+            groups.setdefault(tuple(ports), []).append(names[0] if names else ip)
+
+        # UDP nmap ports are U:-prefixed to match the -sU scan explicitly.
+        pfx = "U:" if is_udp else ""
+        jobs = [
+            (targets, ["-p", ",".join(f"{pfx}{p}" for p in ports)])
+            for ports, targets in groups.items()
+        ]
+        logger.info(
+            f"Service-scanning {len(scannable)} {protocol} host(s), grouped into "
+            f"{len(jobs)} distinct port-set(s); {named} scanned by hostname"
+        )
+        success = _run_nmap_jobs(jobs, stage_dir, config, logger, known_up=True,
+                                 protocol=protocol, out_prefix=out_prefix)
+    else:
+        # Fallback: no masscan -> nmap does discovery + service itself. Much
+        # slower, host discovery left on to avoid fully scanning dead space.
+        # masscan is strongly recommended here.
+        if is_udp:
+            port_args = ["-p", ",".join(f"U:{p}" for p in _udp_ports(config))]
+            mode = "udp"
+        else:
+            mode = scan_cfg.get("scan_mode", "full")
+            port_args = (["--top-ports", str(scan_cfg.get("nmap_top_ports", 1000))]
+                         if mode == "top-ports" else ["-p-"])
+        logger.warning(
+            f"Falling back to a direct nmap {protocol} scan without masscan "
+            f"(mode={mode}); this is slow. Install masscan / fix passwordless "
+            f"sudo for speed."
+        )
+        fb_targets = [sorted(ip_to_hostnames.get(ip, [ip]))[0] for ip in resolved_ips]
+        fb_targets += cidr_ranges
+        success = _run_nmap_jobs([(fb_targets, port_args)], stage_dir, config, logger,
+                                 known_up=False, protocol=protocol, out_prefix=out_prefix)
+
+    if not success:
+        return False
+
+    # Phase 3: Convert to Excel
+    xml_path = stage_dir / f"{out_prefix}_results.xml"
+    if xml_path.exists():
+        _nmap_xml_to_excel(str(xml_path), str(xlsx_file), ip_to_hostnames, logger)
+    else:
+        logger.error(f"nmap {protocol} XML output not found")
+        return False
+
+    return True
+
+
 def run(run_dir: Path, config: dict) -> bool:
     logger = setup_logging(run_dir, "s7_portscan")
     stage_dir = get_stage_dir(run_dir, "s7_portscan")
-
-    xlsx_file = stage_dir / "port_scan_results.xlsx"
 
     # Port scanning has no human-review gate; whenever this stage is invoked it
     # re-scans. Clear regenerated artifacts first so stale batch/scan files from
@@ -586,7 +763,8 @@ def run(run_dir: Path, config: dict) -> bool:
     clean_stage_dir(
         stage_dir,
         preserve=PRESERVED_ON_AUTOCLEAN + (
-            "masscan_output.*", "ip_hostname_map.json", "resolution_gate.json",
+            "masscan_output.*", "masscan_udp_output.*",
+            "ip_hostname_map.json", "resolution_gate.json",
         ),
         logger=logger,
     )
@@ -636,87 +814,25 @@ def run(run_dir: Path, config: dict) -> bool:
     targets_file = stage_dir / "scan_targets.txt"
     write_lines(targets_file, scan_targets)
 
-    # Phase 1: masscan port sweep. Its open-ports-per-host IS the discovery --
-    # any host with an open port is found, so there is no separate liveness step
-    # that could miss a high-port-only host.
-    masscan_output = stage_dir / "masscan_output.json"
-    ip_ports = _run_masscan(str(targets_file), str(masscan_output), config, logger)
+    # Phases 1-3 per protocol. TCP always runs and writes port_scan_results.xlsx.
+    # UDP is opt-in (port_scan.scan_udp): a SEPARATE masscan sweep over a curated
+    # port list that compiles to its own udp_scan_results.xlsx, reusing the same
+    # resolution gate so there is no second DNS pass. The two are independent, so
+    # UDP runs even when TCP found nothing, and its outcome is combined below.
+    tcp_ok = _scan_protocol(
+        "tcp", targets_file, ip_to_hostnames, resolved_ips, cidr_ranges,
+        stage_dir, config, logger,
+    )
 
-    cap = int(scan_cfg.get("max_open_ports_per_host", 500))
-
-    if ip_ports is not None:
-        if not ip_ports:
-            logger.warning("No hosts with open ports found")
-            return True
-
-        # Hosts reporting an implausible number of open ports are almost always a
-        # firewall/LB/tarpit faking open; feeding thousands of ports to nmap -sV
-        # would hang. Record and skip them for the service scan.
-        filtered = {ip: p for ip, p in ip_ports.items() if len(p) > cap}
-        scannable = {ip: p for ip, p in ip_ports.items() if len(p) <= cap}
-        if filtered:
-            save_json(stage_dir / "filtered_hosts.json",
-                      {ip: len(p) for ip, p in sorted(filtered.items())})
-            logger.warning(
-                f"{len(filtered)} host(s) exceeded max_open_ports_per_host={cap} "
-                f"(likely filtered/all-open); skipped for service scan -- see "
-                f"filtered_hosts.json"
-            )
-
-        save_json(stage_dir / "masscan_open_ports.json",
-                  dict(sorted(ip_ports.items())))
-        write_lines(stage_dir / "masscan_alive.txt", sorted(scannable.keys()))
-
-        # Group hosts by their exact open-port set, so each distinct set is one
-        # nmap job (the common {80,443} collapses to a single invocation) while
-        # each host is still probed only on the ports it actually has open. The
-        # representative hostname per IP lets nmap record the name natively; the
-        # full hostname list per IP stays in ip_hostname_map for the report.
-        groups: dict[tuple[int, ...], list[str]] = {}
-        named = 0
-        for ip, ports in scannable.items():
-            names = sorted(ip_to_hostnames.get(ip, []))
-            if names:
-                named += 1
-            groups.setdefault(tuple(ports), []).append(names[0] if names else ip)
-
-        jobs = [
-            (targets, ["-p", ",".join(str(p) for p in ports)])
-            for ports, targets in groups.items()
-        ]
-        logger.info(
-            f"Service-scanning {len(scannable)} host(s), grouped into {len(jobs)} "
-            f"distinct port-set(s); {named} scanned by hostname"
+    udp_ok = True
+    if scan_cfg.get("scan_udp", False):
+        logger.info("UDP scanning enabled (scan_udp) -- running separate UDP sweep")
+        udp_ok = _scan_protocol(
+            "udp", targets_file, ip_to_hostnames, resolved_ips, cidr_ranges,
+            stage_dir, config, logger,
         )
-        success = _run_nmap_jobs(jobs, stage_dir, config, logger, known_up=True)
-    else:
-        # Fallback: no masscan -> nmap does discovery + service itself. Much
-        # slower (full mode scans every port), host discovery left on to avoid
-        # fully scanning dead space. masscan is strongly recommended here.
-        mode = scan_cfg.get("scan_mode", "full")
-        port_args = (["--top-ports", str(scan_cfg.get("nmap_top_ports", 1000))]
-                     if mode == "top-ports" else ["-p-"])
-        logger.warning(
-            f"Falling back to a direct nmap scan without masscan (mode={mode}); "
-            f"this is slow. Install masscan / fix passwordless sudo for speed."
-        )
-        fb_targets = [sorted(ip_to_hostnames.get(ip, [ip]))[0] for ip in resolved_ips]
-        fb_targets += cidr_ranges
-        success = _run_nmap_jobs([(fb_targets, port_args)], stage_dir, config, logger,
-                                 known_up=False)
 
-    if not success:
-        return False
-
-    # Phase 3: Convert to Excel
-    xml_path = stage_dir / "nmap_results.xml"
-    if xml_path.exists():
-        _nmap_xml_to_excel(str(xml_path), str(xlsx_file), ip_to_hostnames, logger)
-    else:
-        logger.error("nmap XML output not found")
-        return False
-
-    return True
+    return tcp_ok and udp_ok
 
 
 def main():
