@@ -61,6 +61,36 @@ def test_masscan_port_args_by_mode():
     assert top == ["--top-ports=1000"] and label == "top-1000"
 
 
+_ONE_HOST = '[{"ip":"1.1.1.1","ports":[{"port":443,"proto":"tcp","status":"open"}]}]'
+
+
+def test_reuse_masscan_returns_cached_when_marked_complete():
+    out = _write("masscan_output.json", _ONE_HOST)
+    s7._mark_masscan_done(out)
+    assert Path(out).with_suffix(".done").exists()
+    # reuse_masscan defaults true; completed sweep -> cached result, no rescan.
+    assert s7._reuse_masscan(out, {}, _LOG) == {"1.1.1.1": [443]}
+
+
+def test_reuse_masscan_skips_without_done_marker():
+    # A scan killed mid-sweep leaves output but no .done marker -> not reused.
+    out = _write("masscan_output.json", _ONE_HOST)
+    assert s7._reuse_masscan(out, {}, _LOG) is None
+
+
+def test_reuse_masscan_disabled_by_config():
+    out = _write("masscan_output.json", _ONE_HOST)
+    s7._mark_masscan_done(out)
+    assert s7._reuse_masscan(out, {"reuse_masscan": False}, _LOG) is None
+
+
+def test_reuse_masscan_ignores_empty_completed_sweep():
+    # Marker present but no open-port hosts -> nothing to service-scan; re-scan.
+    out = _write("masscan_output.json", "")
+    s7._mark_masscan_done(out)
+    assert s7._reuse_masscan(out, {}, _LOG) is None
+
+
 def test_port_set_grouping():
     # Mirrors the grouping in run(): hosts with the same open-port set share one
     # nmap job; each host scanned by its representative hostname (or IP).

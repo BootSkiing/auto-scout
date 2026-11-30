@@ -145,6 +145,13 @@ port_scan:
   # masscan timeout (seconds). null = no timeout (needed for multi-day full
   # scans). In top-ports mode it defaults to 1800 if unset.
   masscan_timeout: null
+  # Reuse a completed masscan sweep on re-run instead of repeating the (often
+  # multi-hour) scan. A sweep is "completed" when masscan_output.json and its
+  # masscan_output.done marker both survive in the stage dir; a scan killed
+  # mid-sweep has no marker and is redone. This is what lets a run that failed
+  # in the nmap phase resume without re-scanning. Set false to always re-scan;
+  # --force wipes the whole stage dir (markers included) for a clean sweep.
+  reuse_masscan: true
   # A host reporting more open ports than this is treated as filtered/all-open
   # (firewall/LB/tarpit) and recorded but skipped for the nmap service scan,
   # which would otherwise hang probing thousands of "open" ports.
