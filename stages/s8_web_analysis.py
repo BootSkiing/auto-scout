@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from lib.config import load_config, get_run_dir, get_stage_dir
 from lib.logging_setup import setup_logging
-from lib.utils import read_lines, write_lines, run_command, load_json, clean_stage_dir
+from lib.utils import read_lines, write_lines, run_command, load_json, clean_stage_dir, PRESERVED_ON_AUTOCLEAN
 
 
 def _is_web_service(service_elem, portid: int, fallback_ports: list[int]) -> bool:
@@ -84,17 +84,38 @@ def _extract_web_targets(nmap_xml: str, fallback_ports: list[int], ip_hostname_m
     return sorted(set(urls))
 
 
+def _chunk(items: list[str], size: int) -> list[list[str]]:
+    """Split a list into fixed-size chunks (the last may be shorter)."""
+    size = max(1, size)
+    return [items[i:i + size] for i in range(0, len(items), size)]
+
+
 def run(run_dir: Path, config: dict) -> bool:
     logger = setup_logging(run_dir, "s8_web")
     stage_dir = get_stage_dir(run_dir, "s8_web")
 
     db_file = stage_dir / "gowitness.sqlite3"
-    if db_file.exists():
-        logger.info("Web analysis already completed (gowitness database exists)")
+    screenshots_dir = stage_dir / "screenshots"
+    chunks_dir = stage_dir / "chunks"
+    done_marker = stage_dir / "gowitness.done"
+
+    # The whole-stage .done marker -- not the mere presence of the db -- proves a
+    # clean finish. gowitness writes the db incrementally, so a scan killed
+    # mid-run leaves a partial db; gating on db existence would mark such a run
+    # "completed" and block any resume (see chunk loop below).
+    if done_marker.exists():
+        logger.info("Web analysis already completed (gowitness.done marker present)")
         return True
 
-    # Clear regenerated outputs (old screenshots/, targets, partial db) before rerun.
-    clean_stage_dir(stage_dir, logger=logger)
+    # Clear regenerated outputs before a re-run, but preserve the incremental db,
+    # the screenshots, and the per-chunk .done markers so a run killed/timed out
+    # mid-scan resumes only its unfinished chunks instead of rescanning from zero.
+    # --force (wipe_stage_dir) still clears them for a clean slate.
+    clean_stage_dir(
+        stage_dir,
+        preserve=PRESERVED_ON_AUTOCLEAN + ("gowitness.sqlite3", "screenshots", "chunks"),
+        logger=logger,
+    )
 
     nmap_xml = run_dir / "s7_portscan" / "nmap_results.xml"
     if not nmap_xml.exists():
@@ -109,6 +130,13 @@ def run(run_dir: Path, config: dict) -> bool:
     http_ports = web_config.get("http_fallback_ports", [80, 443, 8080, 8443, 8000, 8888, 9443])
     threads = web_config.get("gowitness_threads", 10)
     timeout = web_config.get("gowitness_timeout", 15)
+    chunk_size = web_config.get("gowitness_chunk_size", 1000)
+    # Per-chunk wrapper timeout. Each gowitness invocation handles up to
+    # chunk_size URLs; the default leaves margin over the worst case
+    # (chunk_size / threads * timeout). A chunk that overruns is dropped without
+    # its .done marker and retried on the next re-run, so this bounds a single
+    # invocation rather than capping the whole (possibly multi-hour) scan.
+    scan_timeout = web_config.get("gowitness_scan_timeout", 2400)
 
     # Load IP-to-hostname mapping from stage 7 so URLs use real domain names
     ip_hostname_map_file = run_dir / "s7_portscan" / "ip_hostname_map.json"
@@ -119,42 +147,72 @@ def run(run_dir: Path, config: dict) -> bool:
 
     if not urls:
         logger.warning("No web targets found")
+        done_marker.write_text("")
         return True
 
     targets_file = stage_dir / "web_targets.txt"
     write_lines(targets_file, urls)
 
-    screenshots_dir = stage_dir / "screenshots"
     screenshots_dir.mkdir(exist_ok=True)
+    chunks_dir.mkdir(exist_ok=True)
 
-    cmd = [
-        "gowitness", "scan", "file",
-        "--file", str(targets_file),
-        "--write-db",
-        "--write-db-uri", f"sqlite://{db_file}",
-        "--screenshot-path", str(screenshots_dir),
-        "--threads", str(threads),
-        "--timeout", str(timeout),
-    ]
+    # _extract_web_targets returns a sorted list, so chunking is deterministic
+    # across re-runs: chunk i always holds the same URLs, which is what makes the
+    # per-chunk .done markers a valid resume key for the same run dir.
+    chunks = _chunk(urls, chunk_size)
+    logger.info(
+        f"Scanning in {len(chunks)} chunk(s) of up to {chunk_size} "
+        f"({threads} threads, {timeout}s/target, {scan_timeout}s/chunk)"
+    )
 
-    logger.info(f"Running gowitness ({threads} threads, {timeout}s timeout)...")
-    result = run_command(cmd, timeout=3600, logger=logger)
+    failed_chunks = 0
+    for i, chunk_urls in enumerate(chunks):
+        chunk_file = chunks_dir / f"chunk_{i:04d}.txt"
+        chunk_done = chunks_dir / f"chunk_{i:04d}.done"
 
-    if result.returncode != 0:
-        logger.warning(f"gowitness exited with code {result.returncode}")
-        if result.stderr:
-            logger.warning(f"stderr: {result.stderr[:500]}")
+        if chunk_done.exists():
+            logger.info(f"Chunk {i + 1}/{len(chunks)}: already done, skipping")
+            continue
 
-    if db_file.exists():
-        logger.info(f"gowitness database: {db_file}")
-        logger.info(f"Screenshots: {screenshots_dir}")
-        logger.info("")
-        logger.info("To browse results, run:")
-        logger.info(f"  gowitness report server --db-uri sqlite://{db_file} --screenshot-path {screenshots_dir}")
-    else:
+        write_lines(chunk_file, chunk_urls)
+        cmd = [
+            "gowitness", "scan", "file",
+            "--file", str(chunk_file),
+            "--write-db",
+            "--write-db-uri", f"sqlite://{db_file}",
+            "--screenshot-path", str(screenshots_dir),
+            "--threads", str(threads),
+            "--timeout", str(timeout),
+        ]
+        logger.info(f"Chunk {i + 1}/{len(chunks)}: {len(chunk_urls)} targets...")
+        result = run_command(cmd, timeout=scan_timeout, logger=logger)
+
+        if result.returncode == 0:
+            chunk_done.write_text("")
+        else:
+            failed_chunks += 1
+            logger.warning(f"Chunk {i + 1}/{len(chunks)} exited with code {result.returncode}")
+            if result.stderr:
+                logger.warning(f"stderr: {result.stderr[:500]}")
+
+    if not db_file.exists():
         logger.error("gowitness did not produce a database")
         return False
 
+    logger.info(f"gowitness database: {db_file}")
+    logger.info(f"Screenshots: {screenshots_dir}")
+    logger.info("")
+    logger.info("To browse results, run:")
+    logger.info(f"  gowitness report server --db-uri sqlite://{db_file} --screenshot-path {screenshots_dir}")
+
+    if failed_chunks:
+        logger.error(
+            f"{failed_chunks}/{len(chunks)} chunk(s) did not finish (timeout/error); "
+            f"re-run with the same --date to resume the unfinished chunks"
+        )
+        return False
+
+    done_marker.write_text("")
     return True
 
 
