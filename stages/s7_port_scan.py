@@ -23,6 +23,7 @@ from lib.utils import (
     write_lines,
     run_command,
     deduplicate_domains,
+    filter_excluded,
     save_json,
     has_underscore_label,
     clean_stage_dir,
@@ -79,20 +80,42 @@ def _resolve_to_ips(
     return ip_to_hostnames, unresolved
 
 
-def _resolution_gate(all_hostnames: list[str], stage_dir: Path, logger) -> dict[str, list[str]]:
+def _resolution_gate(
+    all_hostnames: list[str],
+    stage_dir: Path,
+    logger,
+    exclusion_patterns: "list[str] | None" = None,
+) -> dict[str, list[str]]:
     """Phase 0 of stage 7: turn a candidate hostname list into scan targets.
 
-    Two passes, each recorded rather than silently dropped:
-      1. Filter out underscore/service labels (_dmarc, _acme-challenge,
+    Three passes, each recorded rather than silently dropped:
+      1. Drop hostnames matching the curated exclusion patterns (third-party
+         CDN / DNS-edge / name-server infra -- the same cleanup.excluded_domain_
+         patterns list s3-s5 use). Applied here too because s6 subdomains flow
+         straight into the scan without passing through the s5 cleanup filter,
+         so NS records (e.g. *.ns.cloudflare.com) would otherwise reach the
+         report ungated.
+      2. Filter out underscore/service labels (_dmarc, _acme-challenge,
          _sip._tcp, and the _wildcard CT-log artifact) -- none are hosts.
-      2. Resolve the remainder to IPv4; names with no A record are set aside.
+      3. Resolve the remainder to IPv4; names with no A record are set aside.
 
     Returns ip_to_hostnames for the names that resolved. The full audit (what
     was filtered, what failed to resolve) is written to resolution_gate.json.
     """
+    exclusion_patterns = exclusion_patterns or []
+    if exclusion_patterns:
+        candidates, excluded = filter_excluded(all_hostnames, exclusion_patterns)
+        if excluded:
+            logger.info(
+                f"Resolution gate: filtered {len(excluded)} hostnames matching "
+                f"exclusion patterns (CDN / DNS-edge / name-server infra)"
+            )
+    else:
+        candidates, excluded = list(all_hostnames), []
+
     scannable: list[str] = []
     service_labels: list[str] = []
-    for host in all_hostnames:
+    for host in candidates:
         (service_labels if has_underscore_label(host) else scannable).append(host)
 
     if service_labels:
@@ -110,6 +133,7 @@ def _resolution_gate(all_hostnames: list[str], stage_dir: Path, logger) -> dict[
 
     save_json(stage_dir / "resolution_gate.json", {
         "input_hostnames": len(all_hostnames),
+        "filtered_excluded_patterns": sorted(excluded),
         "filtered_service_labels": sorted(service_labels),
         "resolved_ip_count": len(ip_to_hostnames),
         "unresolved_hostnames": sorted(unresolved),
@@ -791,9 +815,12 @@ def run(run_dir: Path, config: dict) -> bool:
     # prior run's completed map is reused (matched pair with the masscan sweep),
     # so a resumed run skips re-resolving thousands of names.
     scan_cfg = config.get("port_scan", {})
+    exclusion_patterns = config.get("cleanup", {}).get("excluded_domain_patterns", [])
     ip_to_hostnames = _reuse_resolution(stage_dir, scan_cfg, logger)
     if ip_to_hostnames is None:
-        ip_to_hostnames = _resolution_gate(all_hostnames, stage_dir, logger)
+        ip_to_hostnames = _resolution_gate(
+            all_hostnames, stage_dir, logger, exclusion_patterns
+        )
         # Save the mapping for stage 8 (gowitness needs hostnames for proper HTTP
         # Host headers) and for reuse on a later resumed run.
         save_json(stage_dir / "ip_hostname_map.json", ip_to_hostnames)

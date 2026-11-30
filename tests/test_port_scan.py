@@ -143,6 +143,47 @@ def test_reuse_resolution_ignores_empty_map():
     assert s7._reuse_resolution(d, {}, _LOG) is None
 
 
+def test_resolution_gate_drops_excluded_and_service_labels():
+    # Offline: stub out DNS resolution and capture what survives the gate's
+    # filtering passes. Exclusion patterns (NS infra) and underscore/service
+    # labels must both be dropped before resolution, and both recorded.
+    import json
+
+    d = Path(tempfile.mkdtemp())
+    captured = {}
+
+    def fake_resolve(hostnames, logger, **kw):
+        captured["scannable"] = list(hostnames)
+        return {}, list(hostnames)  # nothing resolves; all land in unresolved
+
+    orig = s7._resolve_to_ips
+    s7._resolve_to_ips = fake_resolve
+    try:
+        s7._resolution_gate(
+            [
+                "www.example.com",
+                "hunts.ns.cloudflare.com",
+                "ns2.dyna-ns.net",
+                "_dmarc.example.com",
+            ],
+            d,
+            _LOG,
+            exclusion_patterns=[r"\.ns\.cloudflare\.com$", r"\.dyna-ns\.net$"],
+        )
+    finally:
+        s7._resolve_to_ips = orig
+
+    # Only the real host reaches resolution.
+    assert captured["scannable"] == ["www.example.com"]
+    audit = json.loads((d / "resolution_gate.json").read_text())
+    assert audit["filtered_excluded_patterns"] == [
+        "hunts.ns.cloudflare.com",
+        "ns2.dyna-ns.net",
+    ]
+    assert audit["filtered_service_labels"] == ["_dmarc.example.com"]
+    assert audit["input_hostnames"] == 4
+
+
 def test_port_set_grouping():
     # Mirrors the grouping in run(): hosts with the same open-port set share one
     # nmap job; each host scanned by its representative hostname (or IP).
