@@ -299,10 +299,12 @@ def _run_nmap_jobs(
     whole scan down (failed batches are logged, skipped, and the rest reported).
     """
     scan_config = config.get("port_scan", {})
-    options = scan_config.get("nmap_options", "-sV --open --version-intensity 7")
+    options = scan_config.get(
+        "nmap_options", "-sV --open --version-intensity 7 --host-timeout 90s"
+    )
     timing = scan_config.get("nmap_timing", "-T4")
     max_parallel = scan_config.get("nmap_max_parallelism", 50)
-    batch_size = scan_config.get("nmap_batch_size", 1000)
+    batch_size = scan_config.get("nmap_batch_size", 256)
     batch_timeout = scan_config.get("nmap_timeout", 3600)
 
     base_args = options.split() + timing.split()
