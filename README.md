@@ -139,10 +139,10 @@ Runs BBOT subdomain enumeration against every domain in `domains_final.txt`, in 
 ### Stage 7: Port Scanning (`s7_portscan`)
 1. **Resolution gate** — drops non-host labels (underscore/service records like `_dmarc`, `_acme-challenge`, and `_wildcard` cert-transparency artifact), resolves the remaining names to IPs (parallel `dig`), and folds in the stage-2 CIDR ranges. Filtered/unresolved names are logged to `resolution_gate.json`.
 2. **masscan** — sweeps ports across all target IPs (all 65,535 in `full` mode; top-N in `top-ports`). Its open-ports-per-host results *are* the discovery, so a host whose only open port is uncommon isn't missed, and partial output from an interrupted scan is salvaged.
-3. **nmap** — service/version scan run per-host on the ports masscan found open, grouped by port-set and sharded into batches. Hosts reporting more than `max_open_ports_per_host` open (likely firewall/LB/tarpit) are logged to `filtered_hosts.json` and skipped. Each IP is scanned via one representative hostname so nmap records the name natively; the full name-per-IP map is kept in `ip_hostname_map.json`.
+3. **nmap** — service/version scan run per-host on the ports masscan found open, grouped by port-set and sharded into batches, with a per-host timeout so one slow host can't stall a batch. Hosts reporting more than `max_open_ports_per_host` open (likely firewall/LB/tarpit) are logged to `filtered_hosts.json` and skipped. Each IP is scanned via one representative hostname so nmap records the name natively; the full name-per-IP map is kept in `ip_hostname_map.json`.
 4. Merges the per-batch nmap XML output into an Excel workbook (Hosts / Services / Summary).
 
-Re-running always re-scans (no "already done" short-circuit) and clears stale artifacts first. If masscan is unavailable, nmap does discovery itself (slower).
+Re-running clears stale nmap artifacts but reuses a completed masscan sweep and its resolution map (`reuse_masscan`), so a run that died in the nmap phase resumes without repeating the hours-long scan; `--force` forces a clean slate. If masscan is unavailable, nmap does discovery itself (slower).
 **Output:** `port_scan_results.xlsx` + the JSON/text artifacts above.
 
 ### Stage 8: Web Analysis (`s8_web`)
