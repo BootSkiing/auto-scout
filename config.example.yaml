@@ -186,6 +186,36 @@ port_scan:
   nmap_batch_size: 256
   nmap_timeout: 3600
 
+  # --- UDP scanning (opt-in) -------------------------------------------------
+  # Off by default. UDP is slow (closed ports are confirmed via ICMP
+  # port-unreachable, which the kernel rate-limits), heavily filtered at network
+  # edges, and only reliable on ports masscan/nmap carry probe payloads for. When
+  # enabled it runs as a SEPARATE masscan sweep over the curated udp_ports list
+  # (never the full 65k range) and compiles to its OWN report,
+  # udp_scan_results.xlsx -- the TCP report (port_scan_results.xlsx) is untouched.
+  # It reuses the same resolution gate as the TCP sweep, so there is no second
+  # DNS pass. NOTE: no-open-UDP does NOT mean no UDP services -- a service whose
+  # probe payload masscan/nmap lack is silently missed. NOTE: the UDP nmap scan
+  # (-sU) needs raw sockets, so it runs under passwordless sudo like masscan
+  # (the TCP -sV scan does not); ensure sudo -n nmap works if enabling this.
+  scan_udp: false
+  # Curated high-signal UDP ports (an explicit list, NOT a range): the ports
+  # masscan ships payloads for and that expose real external services -- DNS(53),
+  # SNMP(161), IKE/IPsec(500/4500), NTP(123), SIP(5060), IPMI(623), SSDP(1900),
+  # etc. Trim or extend per engagement.
+  udp_ports: [53, 67, 69, 111, 123, 137, 138, 161, 500, 514, 520, 623, 1434, 1900, 4500, 5060, 5353, 11211]
+  # UDP masscan send rate (packets/sec). Deliberately far below masscan_rate: a
+  # high UDP rate provokes ICMP-unreachable floods and provider drops that cost
+  # accuracy. Raise cautiously.
+  masscan_udp_rate: 5000
+  # UDP masscan timeout (seconds). The curated list is small, so a bound is safe
+  # (unlike the multi-day full TCP sweep).
+  masscan_udp_timeout: 1800
+  # nmap options for the UDP service scan. -sU is required; -sV fingerprints.
+  # version-intensity is lower and --host-timeout larger than the TCP scan
+  # because UDP probing is slower per host. -n for the same reason as above.
+  nmap_udp_options: "-sU -sV --open --version-intensity 5 --host-timeout 120s -n"
+
 web_analysis:
   # Fallback ports: only used when nmap couldn't fingerprint the service.
   # If nmap identifies a service as http/https, it's screenshotted regardless of port.
