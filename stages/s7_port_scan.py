@@ -415,8 +415,9 @@ def _run_nmap_jobs(
 
     total_targets = sum(len(t) for t, _ in jobs)
     logger.info(
-        f"Running nmap service scan: {total_targets} host(s) in {len(batches)} "
-        f"batch(es) (per-batch timeout {batch_timeout}s)"
+        f"Running nmap service scan: {total_targets} host(s) in {len(jobs)} "
+        f"port-set group(s) sharded into {len(batches)} batch(es) "
+        f"(per-batch timeout {batch_timeout}s)"
     )
 
     batch_xmls: list[Path] = []
@@ -684,8 +685,8 @@ def run(run_dir: Path, config: dict) -> bool:
             for ports, targets in groups.items()
         ]
         logger.info(
-            f"Service-scanning {len(scannable)} host(s) in {len(jobs)} distinct "
-            f"port-set group(s); {named} scanned by hostname"
+            f"Service-scanning {len(scannable)} host(s), grouped into {len(jobs)} "
+            f"distinct port-set(s); {named} scanned by hostname"
         )
         success = _run_nmap_jobs(jobs, stage_dir, config, logger, known_up=True)
     else:
