@@ -26,6 +26,7 @@ from lib.utils import (
     save_json,
     has_underscore_label,
     clean_stage_dir,
+    PRESERVED_ON_AUTOCLEAN,
 )
 
 
@@ -164,6 +165,49 @@ def _parse_masscan(output_file: str, logger) -> dict[str, list[int]]:
     return {ip: sorted(ports) for ip, ports in ip_ports.items()}
 
 
+def _masscan_done_marker(output_file: str) -> Path:
+    """Sibling marker file signalling a masscan sweep ran to completion."""
+    return Path(output_file).with_suffix(".done")
+
+
+def _mark_masscan_done(output_file: str) -> None:
+    """Touch the .done marker -- called only once a sweep has finished, so the
+    marker's presence (not merely the output file's) proves the scan completed
+    rather than being killed mid-run with a partial file on disk."""
+    try:
+        _masscan_done_marker(output_file).write_text("")
+    except OSError:
+        pass
+
+
+def _reuse_masscan(output_file: str, scan_config: dict, logger) -> "dict[str, list[int]] | None":
+    """Return cached masscan results when a prior sweep completed, else None.
+
+    Lets a re-run that failed in a later phase (e.g. the nmap service scan) skip
+    straight past the multi-hour masscan. Reuse requires port_scan.reuse_masscan
+    (default true), the raw output file, and its .done marker -- a scan killed
+    mid-sweep leaves the file but no marker, so it is re-run rather than reused
+    with missing hosts. An empty-but-complete result isn't taken via this fast
+    path (there would be nothing to service-scan anyway), so it falls through to
+    a fresh scan.
+    """
+    if not scan_config.get("reuse_masscan", True):
+        return None
+    out = Path(output_file)
+    if not (out.exists() and _masscan_done_marker(output_file).exists()):
+        return None
+    cached = _parse_masscan(output_file, logger)
+    if not cached:
+        return None
+    total = sum(len(v) for v in cached.values())
+    logger.info(
+        f"Reusing existing masscan results ({len(cached)} hosts, {total} open "
+        f"ports) from a completed sweep in {out.name} -- delete it (or set "
+        f"port_scan.reuse_masscan=false) to force a fresh scan"
+    )
+    return cached
+
+
 def _run_masscan(targets_file: str, output_file: str, config: dict, logger) -> "dict[str, list[int]] | None":
     """Run masscan; return {ip: [open ports]}.
 
@@ -172,7 +216,9 @@ def _run_masscan(targets_file: str, output_file: str, config: dict, logger) -> "
     high-port-only host. Returns {} when the scan ran but found nothing, and
     None only when masscan is unavailable or failed with no salvageable output
     (so the caller can fall back to a direct nmap scan). Partial output from an
-    interrupted multi-day scan is kept rather than discarded.
+    interrupted multi-day scan is kept rather than discarded. A completed sweep
+    from an earlier run is reused when present (see _reuse_masscan), so a re-run
+    that failed later (e.g. in the nmap phase) skips the long scan.
     """
     scan_config = config.get("port_scan", {})
     rate = scan_config.get("masscan_rate", 40000)
@@ -188,9 +234,21 @@ def _run_masscan(targets_file: str, output_file: str, config: dict, logger) -> "
     default_timeout = None if mode == "full" else 1800
     timeout = scan_config.get("masscan_timeout", default_timeout)
 
+    # Reuse a prior completed sweep instead of repeating the multi-hour scan
+    # (checked before the masscan-availability test, so a re-run can finish the
+    # nmap phase even on a box without masscan).
+    cached = _reuse_masscan(output_file, scan_config, logger)
+    if cached is not None:
+        return cached
+
     if not shutil.which("masscan"):
         logger.warning("masscan not installed -- cannot run the port sweep")
         return None
+
+    # Not reusing: drop any stale output/marker so masscan writes a clean file
+    # (-oJ appends to an existing file) and no old completion marker survives.
+    _masscan_done_marker(output_file).unlink(missing_ok=True)
+    Path(output_file).unlink(missing_ok=True)
 
     port_args, label = _masscan_port_args(config)
     cmd = [
@@ -226,7 +284,10 @@ def _run_masscan(targets_file: str, output_file: str, config: dict, logger) -> "
     if not ip_ports:
         # Nothing parsed: treat a clean exit as "legitimately empty", a non-zero
         # exit as a real failure the caller should fall back from.
-        return None if result.returncode != 0 else {}
+        if result.returncode != 0:
+            return None
+        _mark_masscan_done(output_file)
+        return {}
 
     if result.returncode != 0:
         logger.warning(
@@ -238,6 +299,7 @@ def _run_masscan(targets_file: str, output_file: str, config: dict, logger) -> "
     logger.info(
         f"masscan found {len(ip_ports)} hosts with open ports ({total_ports} open ports total)"
     )
+    _mark_masscan_done(output_file)
     return ip_ports
 
 
@@ -485,8 +547,15 @@ def run(run_dir: Path, config: dict) -> bool:
 
     # Port scanning has no human-review gate; whenever this stage is invoked it
     # re-scans. Clear regenerated artifacts first so stale batch/scan files from
-    # a previous (possibly larger) run can't be merged into the new report.
-    clean_stage_dir(stage_dir, logger=logger)
+    # a previous (possibly larger) run can't be merged into the new report. A
+    # completed masscan sweep (masscan_output.json + its .done marker) is
+    # preserved so a re-run after a later-phase failure reuses it instead of
+    # repeating the multi-hour scan; --force (wipe_stage_dir) still clears it.
+    clean_stage_dir(
+        stage_dir,
+        preserve=PRESERVED_ON_AUTOCLEAN + ("masscan_output.*",),
+        logger=logger,
+    )
 
     # Gather targets: subdomains + IP ranges
     subdomains_file = run_dir / "s6_subdomains" / "subdomains.txt"
