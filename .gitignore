@@ -23,6 +23,8 @@ runs/*
 
 # --- Editor / OS / tooling ---
 .claude/settings.local.json
+# Local Claude Code context (this device only; not shared)
+CLAUDE.md
 .idea/
 .vscode/
 *.swp
