@@ -239,6 +239,13 @@ web_analysis:
     - 9443
   gowitness_threads: 10
   gowitness_timeout: 15
+  # Targets per gowitness invocation. The scan is split into chunks so a run
+  # killed/timed out mid-scan resumes only its unfinished chunks on re-run
+  # (same --date), reusing the incremental db and screenshots.
+  gowitness_chunk_size: 1000
+  # Wrapper timeout per chunk (seconds). Keep it above the worst case,
+  # chunk_size / threads * gowitness_timeout; a chunk that overruns is retried.
+  gowitness_scan_timeout: 2400
 
 extras:
   dns_security: true

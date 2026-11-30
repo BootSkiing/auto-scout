@@ -149,6 +149,9 @@ Re-running clears stale nmap artifacts but reuses a completed masscan sweep and 
 
 ### Stage 8: Web Analysis (`s8_web`)
 Screenshots every HTTP service nmap identified (by service/product, any port) with gowitness; a fallback port list covers open ports nmap couldn't fingerprint.
+
+The scan is split into chunks of `gowitness_chunk_size` targets (default 1000), each a separate gowitness invocation against the shared db bounded by `gowitness_scan_timeout` (default 2400s). A chunk that finishes cleanly gets a `.done` marker and is skipped on re-run, so a run killed or timed out mid-scan resumes only its unfinished chunks (same `--date`) instead of rescanning from zero — the incremental db and screenshots are preserved. The stage is marked complete only once every chunk finishes and the `gowitness.done` marker is written; a run with any unfinished chunk fails the stage so it resumes rather than being recorded as done. `--force` clears everything for a clean slate.
+
 **Output:** `gowitness.sqlite3`, `screenshots/`. Browse with:
 ```bash
 gowitness report server --db-uri sqlite:///path/to/runs/<date>/s8_web/gowitness.sqlite3 --screenshot-path /path/to/runs/<date>/s8_web/screenshots
