@@ -117,6 +117,35 @@ def _resolution_gate(all_hostnames: list[str], stage_dir: Path, logger) -> dict[
     return ip_to_hostnames
 
 
+def _reuse_resolution(stage_dir: Path, scan_config: dict, logger) -> "dict[str, list[str]] | None":
+    """Return a prior run's resolution-gate map (ip -> hostnames), or None.
+
+    ip_hostname_map.json is written only after the gate has resolved every
+    candidate -- resolution is a single blocking pass, so the file never exists
+    half-written -- making its presence a reliable "gate completed" signal.
+    Governed by the same port_scan.reuse_masscan switch as the sweep: the map
+    and the masscan results are a matched pair (the sweep targeted exactly these
+    IPs), so a resumed run must reuse both or neither.
+    """
+    if not scan_config.get("reuse_masscan", True):
+        return None
+    map_file = stage_dir / "ip_hostname_map.json"
+    if not map_file.exists():
+        return None
+    try:
+        with open(map_file) as f:
+            cached = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not cached:
+        return None
+    logger.info(
+        f"Reusing resolution-gate results for {len(cached)} IPs from a prior run "
+        f"(ip_hostname_map.json) -- skipping DNS re-resolution"
+    )
+    return cached
+
+
 def _masscan_port_args(config: dict) -> tuple[list[str], str]:
     """masscan's port-selection args + a short label, per scan_mode.
 
@@ -548,12 +577,16 @@ def run(run_dir: Path, config: dict) -> bool:
     # Port scanning has no human-review gate; whenever this stage is invoked it
     # re-scans. Clear regenerated artifacts first so stale batch/scan files from
     # a previous (possibly larger) run can't be merged into the new report. A
-    # completed masscan sweep (masscan_output.json + its .done marker) is
-    # preserved so a re-run after a later-phase failure reuses it instead of
-    # repeating the multi-hour scan; --force (wipe_stage_dir) still clears it.
+    # completed masscan sweep (masscan_output.json + its .done marker) and the
+    # resolution-gate map it was based on (ip_hostname_map.json, plus the
+    # resolution_gate.json audit) are preserved so a re-run after a later-phase
+    # failure reuses them instead of repeating the multi-hour scan and the DNS
+    # resolution; --force (wipe_stage_dir) still clears them.
     clean_stage_dir(
         stage_dir,
-        preserve=PRESERVED_ON_AUTOCLEAN + ("masscan_output.*",),
+        preserve=PRESERVED_ON_AUTOCLEAN + (
+            "masscan_output.*", "ip_hostname_map.json", "resolution_gate.json",
+        ),
         logger=logger,
     )
 
@@ -575,11 +608,16 @@ def run(run_dir: Path, config: dict) -> bool:
         return True
 
     # Phase 0: resolution gate -- filter non-host labels, resolve the rest,
-    # and record what was dropped. Preserves every resolved hostname per IP.
-    ip_to_hostnames = _resolution_gate(all_hostnames, stage_dir, logger)
-
-    # Save the mapping for stage 8 (gowitness needs hostnames for proper HTTP Host headers)
-    save_json(stage_dir / "ip_hostname_map.json", ip_to_hostnames)
+    # and record what was dropped. Preserves every resolved hostname per IP. A
+    # prior run's completed map is reused (matched pair with the masscan sweep),
+    # so a resumed run skips re-resolving thousands of names.
+    scan_cfg = config.get("port_scan", {})
+    ip_to_hostnames = _reuse_resolution(stage_dir, scan_cfg, logger)
+    if ip_to_hostnames is None:
+        ip_to_hostnames = _resolution_gate(all_hostnames, stage_dir, logger)
+        # Save the mapping for stage 8 (gowitness needs hostnames for proper HTTP
+        # Host headers) and for reuse on a later resumed run.
+        save_json(stage_dir / "ip_hostname_map.json", ip_to_hostnames)
 
     # Combine resolved IPs with the IP ranges. masscan accepts both individual
     # IPs and CIDR notation in its target file, so ranges are passed as-is
@@ -603,7 +641,6 @@ def run(run_dir: Path, config: dict) -> bool:
     masscan_output = stage_dir / "masscan_output.json"
     ip_ports = _run_masscan(str(targets_file), str(masscan_output), config, logger)
 
-    scan_cfg = config.get("port_scan", {})
     cap = int(scan_cfg.get("max_open_ports_per_host", 500))
 
     if ip_ports is not None:
