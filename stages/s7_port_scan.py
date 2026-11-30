@@ -391,7 +391,7 @@ def _run_nmap_jobs(
     """
     scan_config = config.get("port_scan", {})
     options = scan_config.get(
-        "nmap_options", "-sV --open --version-intensity 7 --host-timeout 90s"
+        "nmap_options", "-sV --open --version-intensity 7 --host-timeout 90s -n"
     )
     timing = scan_config.get("nmap_timing", "-T4")
     max_parallel = scan_config.get("nmap_max_parallelism", 50)

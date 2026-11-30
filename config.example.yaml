@@ -168,7 +168,11 @@ port_scan:
   # filtered host can't consume the whole batch budget -- this is what keeps a
   # batch finishing (and writing valid XML) within nmap_timeout. Hosts with many
   # "open" ports are the main risk; 90s is ample for the common 80/443 host.
-  nmap_options: "-sV --open --version-intensity 7 --host-timeout 90s"
+  # -n disables nmap's reverse DNS: stage 3 already does rDNS across the IP
+  # ranges through the scope/exclusion gates, so nmap's live PTR only re-adds
+  # filtered noise (straight into the report, ungated) at the cost of a lookup
+  # per host -- and for hosts scanned by name the PTR result is never even read.
+  nmap_options: "-sV --open --version-intensity 7 --host-timeout 90s -n"
   nmap_timing: "-T4"
   nmap_max_parallelism: 50
   # Service scan is sharded into batches so one stuck batch can't kill the whole
