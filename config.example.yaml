@@ -103,6 +103,16 @@ cleanup:
     - '\.edgecastcdn\.net$'
     - '\.incapdns\.net$'
     - '\.llnwd\.net$'
+    # Third-party authoritative name servers -- never the target's own scannable
+    # assets. These arrive mainly via s6 subdomain enum (bbot resolves NS
+    # records) and are now dropped in the s7 resolution gate as well. Keep this
+    # list provider-keyed rather than a broad '^ns\d+\.' regex, which would also
+    # drop a target's own in-scope name servers.
+    - '\.ns\.cloudflare\.com$'
+    - '\.ns\.porkbun\.com$'
+    - '\.dyna-ns\.net$'
+    - '\.share-dns\.com$'
+    - '\.domaincontrol\.com$'
   parking_check_timeout: 5
   parking_check_threads: 20
 

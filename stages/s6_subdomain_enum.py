@@ -5,6 +5,7 @@ Runs bbot passive subdomain enumeration against the cleaned domain list.
 """
 import argparse
 import glob
+import json
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from lib.config import load_config, get_run_dir, get_stage_dir
 from lib.logging_setup import setup_logging
-from lib.utils import read_lines, write_lines, deduplicate_domains, run_command, clean_stage_dir
+from lib.utils import read_lines, write_lines, deduplicate_domains, run_command, clean_stage_dir, save_json
 from lib.scope import Scope
 
 
@@ -123,6 +124,42 @@ def _collect_subdomains(output_dir: Path, logger) -> list[str]:
     return subdomains
 
 
+def _collect_nameservers(output_dir: Path, logger) -> set[str]:
+    """Authoritative name servers of the in-scope domains, read from bbot's JSON.
+
+    Every DNS_NAME event carries dns_children.{NS,SOA} -- the exact NS/SOA record
+    targets of that domain (e.g. schwabcreditcard.com -> ns*.markmonitor.com).
+    Their union is precisely the third-party DNS infrastructure (markmonitor,
+    awsdns, googledomains, domaincontrol, ...) that is never the target's own
+    scannable asset. bbot also emits each as a standalone out-of-scope DNS_NAME
+    event, which the CSV harvest in _collect_subdomains would otherwise re-admit.
+
+    Keyed on DNS record type, so hosting endpoints reached via A/CNAME (EC2, ELB,
+    S3, *.azurewebsites.net, ...) are never in this set and are never dropped.
+    """
+    nameservers: set[str] = set()
+    for json_file in output_dir.rglob("output.json"):
+        try:
+            with open(json_file) as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue  # bbot writes newline-delimited JSON; skip partials
+                    children = event.get("dns_children") or {}
+                    for record_type in ("NS", "SOA"):
+                        for host in children.get(record_type, []) or []:
+                            h = host.strip().lower().rstrip(".")
+                            if h:
+                                nameservers.add(h)
+        except Exception as e:
+            logger.debug(f"Error reading {json_file}: {e}")
+    return nameservers
+
+
 def run(run_dir: Path, config: dict) -> bool:
     logger = setup_logging(run_dir, "s6_subdomains")
     stage_dir = get_stage_dir(run_dir, "s6_subdomains")
@@ -198,6 +235,37 @@ def run(run_dir: Path, config: dict) -> bool:
     all_subdomains = deduplicate_domains(all_subdomains)
     logger.info(f"Total unique subdomains: {len(all_subdomains)}")
 
+    # Drop the targets' own authoritative name servers. bbot reports these as
+    # each in-scope domain's NS/SOA record targets; they live in third-party DNS
+    # zones (markmonitor, awsdns, googledomains, ...) and are never the target's
+    # own scannable assets, yet bbot also emits each as a standalone out-of-scope
+    # DNS_NAME that the CSV harvest re-admits. Keyed on record type, not a
+    # provider blocklist -- so EC2/ELB/S3 hosting (reached via A/CNAME) is kept.
+    # A name server that is itself under a seeded apex (a target self-hosting
+    # DNS, e.g. ns1.target.com) is a real in-scope asset and is preserved.
+    nameservers = _collect_nameservers(bbot_output_dir, logger)
+    apexes = {d.strip().lower().rstrip(".") for d in domains if d.strip()}
+
+    def _under_apex(host: str) -> bool:
+        h = host.strip().lower().rstrip(".")
+        return any(h == a or h.endswith("." + a) for a in apexes)
+
+    ns_removed = sorted(
+        s for s in all_subdomains
+        if s.strip().lower().rstrip(".") in nameservers and not _under_apex(s)
+    )
+    if ns_removed:
+        removed_set = set(ns_removed)
+        all_subdomains = [s for s in all_subdomains if s not in removed_set]
+        save_json(stage_dir / "nameservers_removed.json", {
+            "count": len(ns_removed),
+            "removed": ns_removed,
+        })
+        logger.info(
+            f"Removed {len(ns_removed)} out-of-scope name servers (NS/SOA "
+            f"targets of in-scope domains); see nameservers_removed.json"
+        )
+
     # Remove out-of-scope subdomains newly discovered here so they don't flow
     # into port scanning / web analysis. (s6 has no human gate.)
     scope = Scope(config)
@@ -214,7 +282,6 @@ def run(run_dir: Path, config: dict) -> bool:
             parent = ".".join(parts[-2:])
             by_parent.setdefault(parent, []).append(sub)
 
-    from lib.utils import save_json
     save_json(stage_dir / "subdomains_by_domain.json", by_parent)
 
     return True
