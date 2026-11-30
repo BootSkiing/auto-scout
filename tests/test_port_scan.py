@@ -91,6 +91,26 @@ def test_reuse_masscan_ignores_empty_completed_sweep():
     assert s7._reuse_masscan(out, {}, _LOG) is None
 
 
+def test_reuse_resolution_returns_saved_map():
+    d = Path(tempfile.mkdtemp())
+    (d / "ip_hostname_map.json").write_text('{"1.1.1.1": ["a.example.com"]}')
+    assert s7._reuse_resolution(d, {}, _LOG) == {"1.1.1.1": ["a.example.com"]}
+
+
+def test_reuse_resolution_skips_when_absent_or_disabled():
+    d = Path(tempfile.mkdtemp())
+    assert s7._reuse_resolution(d, {}, _LOG) is None  # no saved map yet
+    (d / "ip_hostname_map.json").write_text('{"1.1.1.1": ["a.example.com"]}')
+    # Same switch as the sweep disables resolution reuse too.
+    assert s7._reuse_resolution(d, {"reuse_masscan": False}, _LOG) is None
+
+
+def test_reuse_resolution_ignores_empty_map():
+    d = Path(tempfile.mkdtemp())
+    (d / "ip_hostname_map.json").write_text('{}')
+    assert s7._reuse_resolution(d, {}, _LOG) is None
+
+
 def test_port_set_grouping():
     # Mirrors the grouping in run(): hosts with the same open-port set share one
     # nmap job; each host scanned by its representative hostname (or IP).

@@ -148,9 +148,12 @@ port_scan:
   # Reuse a completed masscan sweep on re-run instead of repeating the (often
   # multi-hour) scan. A sweep is "completed" when masscan_output.json and its
   # masscan_output.done marker both survive in the stage dir; a scan killed
-  # mid-sweep has no marker and is redone. This is what lets a run that failed
-  # in the nmap phase resume without re-scanning. Set false to always re-scan;
-  # --force wipes the whole stage dir (markers included) for a clean sweep.
+  # mid-sweep has no marker and is redone. This also reuses the resolution-gate
+  # map (ip_hostname_map.json) the sweep was based on -- the two are a matched
+  # pair, so a resumed run skips both the DNS resolution and the scan. This is
+  # what lets a run that failed in the nmap phase resume cheaply. Set false to
+  # always re-resolve and re-scan; --force wipes the whole stage dir (markers
+  # included) for a clean slate.
   reuse_masscan: true
   # A host reporting more open ports than this is treated as filtered/all-open
   # (firewall/LB/tarpit) and recorded but skipped for the nmap service scan,
