@@ -4,6 +4,7 @@ Stage 8: Web Analysis
 Parses nmap XML for web services and runs gowitness for screenshotting.
 """
 import argparse
+import os
 import shutil
 import sys
 import xml.etree.ElementTree as ET
@@ -98,6 +99,35 @@ def _chunk(items: list[str], size: int) -> list[list[str]]:
     return [items[i:i + size] for i in range(0, len(items), size)]
 
 
+def _reclaim_chrome_tmp(chrome_tmp: Path, logger) -> int:
+    """Delete the per-launch browser profiles gowitness/chromedp leaves behind.
+
+    chromedp spins up a fresh user-data-dir per launch (gowitness-v3-chromedp-*),
+    each full of tiny cache/cookie files. Left to pile up across chunks these
+    exhaust *inodes* on whatever filesystem backs the temp dir long before they
+    use any real space -- on EC2 a 1M-inode tmpfs /tmp hit 100% inodes and every
+    Chromium launch then died with "No space left on device (28)" binding its
+    singleton socket. We point TMPDIR at this dir (on the roomy run volume) and
+    clear it after each chunk. Nothing else runs between chunks and we own the
+    dir, so wiping it wholesale is safe. Returns the count removed.
+    """
+    if not chrome_tmp.exists():
+        return 0
+    removed = 0
+    for entry in chrome_tmp.iterdir():
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink()
+            removed += 1
+        except OSError:
+            pass
+    if removed and logger:
+        logger.debug(f"Reclaimed {removed} gowitness temp dir(s) from {chrome_tmp.name}/")
+    return removed
+
+
 def run(run_dir: Path, config: dict) -> bool:
     logger = setup_logging(run_dir, "s8_web")
     stage_dir = get_stage_dir(run_dir, "s8_web")
@@ -106,6 +136,12 @@ def run(run_dir: Path, config: dict) -> bool:
     screenshots_dir = stage_dir / "screenshots"
     chunks_dir = stage_dir / "chunks"
     done_marker = stage_dir / "gowitness.done"
+    # Private TMPDIR for the browser gowitness drives, kept on the run volume
+    # instead of the system /tmp (often a small tmpfs). chromedp's per-launch
+    # profile dirs would otherwise exhaust /tmp's inodes; see
+    # _reclaim_chrome_tmp. Not in the clean_stage_dir preserve list, so a re-run
+    # also starts by wiping any profiles stranded from a killed scan.
+    chrome_tmp = stage_dir / "chrome-tmp"
 
     # The whole-stage .done marker -- not the mere presence of the db -- proves a
     # clean finish. gowitness writes the db incrementally, so a scan killed
@@ -163,6 +199,10 @@ def run(run_dir: Path, config: dict) -> bool:
 
     screenshots_dir.mkdir(exist_ok=True)
     chunks_dir.mkdir(exist_ok=True)
+    chrome_tmp.mkdir(exist_ok=True)
+    # Reclaim any profiles left behind by a scan killed mid-chunk before starting.
+    _reclaim_chrome_tmp(chrome_tmp, logger)
+    scan_env = {**os.environ, "TMPDIR": str(chrome_tmp)}
 
     # _extract_web_targets returns a sorted list, so chunking is deterministic
     # across re-runs: chunk i always holds the same URLs, which is what makes the
@@ -193,7 +233,12 @@ def run(run_dir: Path, config: dict) -> bool:
             "--timeout", str(timeout),
         ]
         logger.info(f"Chunk {i + 1}/{len(chunks)}: {len(chunk_urls)} targets...")
-        result = run_command(cmd, timeout=scan_timeout, logger=logger)
+        result = run_command(cmd, timeout=scan_timeout, logger=logger, env=scan_env)
+
+        # Clear the browser profiles this chunk created before the next one runs,
+        # so inode use stays flat across a long multi-chunk scan. Done regardless
+        # of exit status -- a timed-out/killed chunk leaves the most behind.
+        _reclaim_chrome_tmp(chrome_tmp, logger)
 
         if result.returncode == 0:
             chunk_done.write_text("")

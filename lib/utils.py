@@ -184,6 +184,7 @@ def run_command(
     timeout: int = None,
     cwd: str = None,
     logger: logging.Logger = None,
+    env: dict = None,
 ) -> subprocess.CompletedProcess:
     if logger:
         logger.debug(f"Running: {' '.join(cmd)}")
@@ -194,6 +195,7 @@ def run_command(
             text=True,
             timeout=timeout,
             cwd=cwd,
+            env=env,
         )
     except subprocess.TimeoutExpired as e:
         # Never let a timeout propagate and abort the whole pipeline. Return a
