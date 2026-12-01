@@ -41,6 +41,18 @@ def _is_ssl(service_elem, portid: int) -> bool:
     return False
 
 
+def _build_url(scheme: str, host: str, port: int) -> str:
+    """Compose a probe URL, omitting the port for the scheme's default (80/443).
+
+    Shared with stage 10, which rebuilds these exact URLs as the keys to join
+    gowitness results back onto port rows -- keep the two in sync.
+    """
+    port = int(port)
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
 def _extract_web_targets(nmap_xml: str, fallback_ports: list[int], ip_hostname_map: dict[str, list[str]], logger) -> list[str]:
     tree = ET.parse(nmap_xml)
     root = tree.getroot()
@@ -75,11 +87,7 @@ def _extract_web_targets(nmap_xml: str, fallback_ports: list[int], ip_hostname_m
 
             scheme = "https" if _is_ssl(service_elem, portid) else "http"
             for target in targets:
-                if (scheme == "http" and portid == 80) or (scheme == "https" and portid == 443):
-                    url = f"{scheme}://{target}"
-                else:
-                    url = f"{scheme}://{target}:{portid}"
-                urls.append(url)
+                urls.append(_build_url(scheme, target, portid))
 
     return sorted(set(urls))
 

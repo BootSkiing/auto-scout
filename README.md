@@ -140,12 +140,12 @@ Runs BBOT subdomain enumeration against every domain in `domains_final.txt`, in 
 1. **Resolution gate** — drops non-host labels (underscore/service records like `_dmarc`, `_acme-challenge`, and `_wildcard` cert-transparency artifact), resolves the remaining names to IPs (parallel `dig`), and folds in the stage-2 CIDR ranges. Filtered/unresolved names are logged to `resolution_gate.json`.
 2. **masscan** — sweeps ports across all target IPs (all 65,535 in `full` mode; top-N in `top-ports`). Its open-ports-per-host results *are* the discovery, so a host whose only open port is uncommon isn't missed, and partial output from an interrupted scan is salvaged.
 3. **nmap** — service/version scan run per-host on the ports masscan found open, grouped by port-set and sharded into batches, with a per-host timeout so one slow host can't stall a batch. Hosts reporting more than `max_open_ports_per_host` open (likely firewall/LB/tarpit) are logged to `filtered_hosts.json` and skipped. Each IP is scanned via one representative hostname so nmap records the name natively; the full name-per-IP map is kept in `ip_hostname_map.json`.
-4. Merges the per-batch nmap XML output into an Excel workbook (Hosts / Services / Summary). The Services sheet flags **Encrypted** services (nmap `tunnel="ssl"`), the **CPE** platform strings (the join key to CVE data), and **Detection** quality (`probe` = actively fingerprinted vs `table` = guessed from the port number, with nmap's 0–10 confidence). The Hosts sheet and Summary carry an **Unconfirmed (masscan)** count — ports masscan saw open that nmap couldn't confirm (rate-limiting / tarpit / flaky-host signal).
+4. Merges the per-batch nmap output into `nmap_results.xml` and records the masscan-found ports per host in `masscan_tcp_open_ports.json`. These (plus the gowitness db from stage 8) are what **stage 10** turns into the Excel report — this stage no longer writes a workbook of its own.
 
 Re-running clears stale nmap artifacts but reuses a completed masscan sweep and its resolution map (`reuse_masscan`), so a run that died in the nmap phase resumes without repeating the hours-long scan; `--force` forces a clean slate. If masscan is unavailable, nmap does discovery itself (slower).
-**Output:** `port_scan_results.xlsx` + the JSON/text artifacts above.
+**Output:** `nmap_results.xml`, `ip_hostname_map.json`, `masscan_tcp_open_ports.json`, + the JSON/text artifacts above.
 
-**UDP scanning (opt-in).** Set `port_scan.scan_udp: true` to add a **separate** masscan sweep over a curated `udp_ports` list (never the full 65k range — UDP is slow, ICMP-rate-limited, and heavily edge-filtered, so a wide sweep is mostly `open|filtered` noise). It reuses the same resolution gate (no second DNS pass) and runs the same masscan→nmap→Excel flow with its own rate (`masscan_udp_rate`) and nmap options (`nmap_udp_options`, `-sU`), compiling to its **own** workbook `udp_scan_results.xlsx` — the TCP report is left untouched, and its sweep (`masscan_udp_output.json`) is reused on re-run just like the TCP one. Caveats: a service whose probe payload masscan/nmap lack is silently missed (no-open-UDP ≠ no-UDP-services), and the UDP nmap scan (`-sU`) needs raw sockets, so it runs under passwordless sudo (`sudo -n nmap`) — the TCP `-sV` scan does not.
+**UDP scanning (opt-in).** Set `port_scan.scan_udp: true` to add a **separate** masscan sweep over a curated `udp_ports` list (never the full 65k range — UDP is slow, ICMP-rate-limited, and heavily edge-filtered, so a wide sweep is mostly `open|filtered` noise). It reuses the same resolution gate (no second DNS pass) and runs the same masscan→nmap flow with its own rate (`masscan_udp_rate`) and nmap options (`nmap_udp_options`, `-sU`), emitting `nmap_udp_results.xml` / `masscan_udp_open_ports.json` that stage 10 folds into the report as a separate **UDP Services** sheet (no web analysis — gowitness probes TCP web ports). Its sweep (`masscan_udp_output.json`) is reused on re-run just like the TCP one. Caveats: a service whose probe payload masscan/nmap lack is silently missed (no-open-UDP ≠ no-UDP-services), and the UDP nmap scan (`-sU`) needs raw sockets, so it runs under passwordless sudo (`sudo -n nmap`) — the TCP `-sV` scan does not.
 
 ### Stage 8: Web Analysis (`s8_web`)
 Screenshots every HTTP service nmap identified (by service/product, any port) with gowitness; a fallback port list covers open ports nmap couldn't fingerprint.
@@ -160,6 +160,16 @@ gowitness report server --db-uri sqlite:///path/to/runs/<date>/s8_web/gowitness.
 ### Stage 9: Extras (`s9_extras`)
 - **DNS Email security** — SPF/DMARC/DKIM per domain; flags missing records, permissive SPF (`+all`/`~all`), unenforced DMARC (`p=none`). → `dns_security.json`.
 - **Google dorks** — generated per domain/corporation (exposed files, admin panels, listings, backups). → `dorks.txt`.
+
+### Stage 10: Report (`s10_report`)
+Builds the single unified workbook `report.xlsx` (at the run root) from stage 7's nmap XML + masscan JSON and stage 8's gowitness SQLite — so it runs once all the scan data exists. Sheets:
+- **Hosts** — one row per IP (hostnames, open-port count, and the **Unconfirmed (masscan)** delta).
+- **Services** — the port inventory with the web analysis folded in. The existing columns (**Encrypted** / **CPE** / **Detection** quality, as before) are joined by **URL, Status, Title, Technologies, Final URL, Server, Failed, Failed Reason** pulled from gowitness. Web services expand to **one row per probed URL (vhost)**, so each hostname on a shared IP+port carries its own status/title/tech; non-web ports stay one row. Rows are joined to gowitness by the exact URL stage 8 probed, so a vhost gowitness didn't record simply has blank web cells.
+- **Summary** — scan totals/date/duration.
+- **UDP Services** — only when a UDP scan ran (plain inventory, no web columns).
+
+The report is rebuilt from scratch whenever the stage runs and degrades gracefully: if the gowitness db is absent (stage 8 skipped/failed) the web columns are present but blank. Because it's a normal stage, a full re-run skips it once completed — to refresh it after re-running an upstream stage, run `./run.sh --date <date> --only s10_report`.
+**Output:** `report.xlsx`.
 
 ## Bulk reverse DNS (optional)
 
@@ -181,7 +191,7 @@ gunzip rdns.parquet.gz
 Backlog of report/data enrichments, grouped by collection cost. Not yet built — captured here so they don't get lost.
 
 **Surface data we already collect**
-- **Web analysis in the report** — fold gowitness's sqlite (HTTP status, page title, final redirect URL, response headers, detected technologies, TLS cert) into a "Web" sheet keyed on IP+port. Turns the report from a port inventory into a triage list ("443 open" → "443 → Citrix login, 200").
+- ~~**Web analysis in the report**~~ — *done (stage 10).* gowitness's sqlite is folded into the Services sheet — HTTP status, page title, detected technologies, final redirect URL, and the `Server` header — one row per probed URL/vhost. TLS certificate metadata (next bullet) is still deferred.
 - **Ownership attribution per host** — carry ASN / network owner / org (from s2/s3/s4) onto the Hosts sheet so results group by "their cloud" vs "odd colo ASN".
 - **HTTP security-header hygiene** — derive HSTS/CSP presence and `Server`/`X-Powered-By` version leakage from headers gowitness already captures.
 - **TLS certificate metadata** — issuer, expiry, SANs (often leak extra scope), self-signed flag.
