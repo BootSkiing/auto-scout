@@ -554,12 +554,12 @@ def _nmap_xml_to_excel(xml_path: str, xlsx_path: str, ip_hostname_map: dict[str,
     # Sheet 1: Hosts
     ws_hosts = wb.active
     ws_hosts.title = "Hosts"
-    host_headers = ["IP Address", "Hostname", "OS Guess", "State", "Open Ports"]
+    host_headers = ["IP Address", "Hostname", "Open Ports"]
     ws_hosts.append(host_headers)
 
     # Sheet 2: Services
     ws_services = wb.create_sheet("Services")
-    svc_headers = ["IP Address", "Hostname", "Port", "Protocol", "State", "Service", "Version", "Extra Info"]
+    svc_headers = ["IP Address", "Hostname", "Port", "Protocol", "Service", "Version", "Extra Info"]
     ws_services.append(svc_headers)
 
     # Sheet 3: Summary
@@ -580,9 +580,6 @@ def _nmap_xml_to_excel(xml_path: str, xlsx_path: str, ip_hostname_map: dict[str,
         if nmap_hostname and nmap_hostname not in hostnames_from_map:
             hostnames_from_map.append(nmap_hostname)
         hostname = ", ".join(hostnames_from_map) if hostnames_from_map else nmap_hostname
-
-        os_elem = host.find(".//osmatch")
-        os_guess = os_elem.get("name", "") if os_elem is not None else ""
 
         status_elem = host.find("status")
         state = status_elem.get("state", "unknown") if status_elem is not None else "unknown"
@@ -614,16 +611,30 @@ def _nmap_xml_to_excel(xml_path: str, xlsx_path: str, ip_hostname_map: dict[str,
 
             version_str = " ".join(filter(None, [product, version])).strip()
 
-            ws_services.append([ip, hostname, portid, protocol, port_state, service_name, version_str, extra])
+            ws_services.append([ip, hostname, portid, protocol, service_name, version_str, extra])
             open_ports.append(f"{portid}/{protocol}")
             total_ports += 1
 
-        ws_hosts.append([ip, hostname, os_guess, state, len(open_ports)])
+        ws_hosts.append([ip, hostname, len(open_ports)])
 
     # Summary sheet
     scan_info = root.find(".//runstats/finished")
     scan_time = scan_info.get("timestr", "N/A") if scan_info is not None else "N/A"
     elapsed = scan_info.get("elapsed", "N/A") if scan_info is not None else "N/A"
+
+    try:
+        total_seconds = int(round(float(elapsed)))
+        hours, remainder = divmod(total_seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        parts = []
+        if hours:
+            parts.append(f"{hours}h")
+        if minutes:
+            parts.append(f"{minutes}m")
+        parts.append(f"{seconds}s")
+        scan_duration = " ".join(parts)
+    except (ValueError, TypeError):
+        scan_duration = elapsed
 
     summary_data = [
         ["Metric", "Value"],
@@ -631,7 +642,7 @@ def _nmap_xml_to_excel(xml_path: str, xlsx_path: str, ip_hostname_map: dict[str,
         ["Hosts Up", hosts_up],
         ["Total Open Ports", total_ports],
         ["Scan Date", scan_time],
-        ["Scan Duration (seconds)", elapsed],
+        ["Scan Duration", scan_duration],
     ]
     for row in summary_data:
         ws_summary.append(row)
