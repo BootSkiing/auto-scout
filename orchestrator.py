@@ -66,15 +66,10 @@ def parse_args():
                         help="Re-run even completed stages, wiping each stage's dir "
                              "first (approved files and resume progress included) for a "
                              "clean-slate run")
-    parser.add_argument("--rdns-mode", dest="rdns_mode", default="api",
-                        choices=["api", "bulk"],
-                        help="s3 reverse-DNS backend: 'api' (per-IP THC API, default) "
-                             "or 'bulk' (local DuckDB query over THC's bulk parquet; "
-                             "requires reverse_dns.bulk.parquet_path)")
     return parser.parse_args()
 
 
-# s3 reverse-DNS backends selectable via --rdns-mode
+# s3 reverse-DNS backends, selected via reverse_dns.mode in config.
 RDNS_MODULES = {
     "api": "stages.s3_reverse_dns",
     "bulk": "stages.s3_rdns_bulk",
@@ -157,13 +152,20 @@ def main():
 
     stages_to_run = determine_stages(args, state)
 
-    # Select the s3 reverse-DNS backend (api vs bulk).
-    rdns_module = RDNS_MODULES[args.rdns_mode]
+    # Select the s3 reverse-DNS backend (api vs bulk) from config.
+    rdns_mode = config.get("reverse_dns", {}).get("mode", "api")
+    if rdns_mode not in RDNS_MODULES:
+        logger.error(
+            f"Invalid reverse_dns.mode {rdns_mode!r}; expected one of "
+            f"{sorted(RDNS_MODULES)}"
+        )
+        sys.exit(1)
+    rdns_module = RDNS_MODULES[rdns_mode]
     stages_to_run = [
         (n, rdns_module if n == "s3_rdns" else m) for n, m in stages_to_run
     ]
     if any(n == "s3_rdns" for n, _ in stages_to_run):
-        logger.info(f"s3 reverse-DNS backend: {args.rdns_mode} ({rdns_module})")
+        logger.info(f"s3 reverse-DNS backend: {rdns_mode} ({rdns_module})")
 
     stage_names_to_run = [n for n, _ in stages_to_run]
     api_warnings = validate_api_keys(config, stage_names_to_run)
