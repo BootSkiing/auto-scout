@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Stage 7: Port Scanning
-masscan for alive host discovery, nmap for service fingerprinting,
-XML-to-Excel conversion.
+masscan for alive host discovery, nmap for service fingerprinting. Emits the
+merged nmap XML + masscan open-port JSON that stage 10 turns into the report.
 """
 import argparse
 import concurrent.futures
@@ -400,7 +400,7 @@ def _run_masscan(targets_file: str, output_file: str, config: dict, logger, prot
 
 
 def _merge_nmap_xml(xml_paths: list[Path], logger) -> "ET.ElementTree | None":
-    """Merge per-batch nmap XML into one tree for the Excel step.
+    """Merge per-batch nmap XML into one tree (the report input for stage 10).
 
     The first parseable batch supplies the <nmaprun> root; <host> elements from
     every other batch are appended onto it and the runstats elapsed time is
@@ -541,171 +541,6 @@ def _run_nmap_jobs(
     return True
 
 
-def _nmap_xml_to_excel(xml_path: str, xlsx_path: str, ip_hostname_map: dict[str, list[str]], logger,
-                       masscan_ports: "dict[str, list[int]] | None" = None):
-    from openpyxl import Workbook
-    from openpyxl.styles import Font, Alignment
-    from openpyxl.utils import get_column_letter
-
-    tree = ET.parse(xml_path)
-    root = tree.getroot()
-
-    wb = Workbook()
-
-    # Sheet 1: Hosts
-    ws_hosts = wb.active
-    ws_hosts.title = "Hosts"
-    # The masscan-vs-nmap delta columns only make sense when a masscan sweep
-    # fed the scan (the fallback path does discovery in nmap itself).
-    show_unconfirmed = masscan_ports is not None
-    masscan_ports = masscan_ports or {}
-
-    host_headers = ["IP Address", "Hostname", "Open Ports"]
-    if show_unconfirmed:
-        host_headers.append("Unconfirmed (masscan)")
-    ws_hosts.append(host_headers)
-
-    # Sheet 2: Services
-    ws_services = wb.create_sheet("Services")
-    svc_headers = ["IP Address", "Hostname", "Port", "Protocol", "Service", "Version",
-                   "Encrypted", "Detection", "CPE", "Extra Info"]
-    ws_services.append(svc_headers)
-
-    # Sheet 3: Summary
-    ws_summary = wb.create_sheet("Summary")
-
-    hosts_up = 0
-    total_ports = 0
-    total_unconfirmed = 0
-
-    for host in root.findall(".//host"):
-        addr_elem = host.find("address[@addrtype='ipv4']")
-        if addr_elem is None:
-            addr_elem = host.find("address")
-        ip = addr_elem.get("addr", "N/A") if addr_elem is not None else "N/A"
-
-        hostnames_from_map = ip_hostname_map.get(ip, [])
-        hostname_elem = host.find(".//hostname")
-        nmap_hostname = hostname_elem.get("name", "") if hostname_elem is not None else ""
-        if nmap_hostname and nmap_hostname not in hostnames_from_map:
-            hostnames_from_map.append(nmap_hostname)
-        hostname = ", ".join(hostnames_from_map) if hostnames_from_map else nmap_hostname
-
-        status_elem = host.find("status")
-        state = status_elem.get("state", "unknown") if status_elem is not None else "unknown"
-
-        if state == "up":
-            hosts_up += 1
-
-        open_ports = []
-        confirmed_portids = set()
-        for port in host.findall(".//port"):
-            port_state_elem = port.find("state")
-            port_state = port_state_elem.get("state", "") if port_state_elem is not None else ""
-
-            if "open" not in port_state:
-                continue
-
-            portid = port.get("portid", "")
-            protocol = port.get("protocol", "")
-
-            service_elem = port.find("service")
-            service_name = ""
-            product = ""
-            version = ""
-            extra = ""
-            encrypted = ""
-            detection = ""
-            cpe_str = ""
-            if service_elem is not None:
-                service_name = service_elem.get("name", "")
-                product = service_elem.get("product", "")
-                version = service_elem.get("version", "")
-                extra = service_elem.get("extrainfo", "")
-                # nmap marks TLS/opportunistic-TLS services with tunnel="ssl".
-                if service_elem.get("tunnel", "") == "ssl":
-                    encrypted = "Yes"
-                # method="probe" = actively fingerprinted; "table" = guessed from
-                # the port number. conf is nmap's 0-10 confidence.
-                method = service_elem.get("method", "")
-                conf = service_elem.get("conf", "")
-                if method:
-                    detection = f"{method} ({conf}/10)" if conf else method
-                # CPE platform strings -- the join key to CVE data.
-                cpe_str = "; ".join(c.text for c in service_elem.findall("cpe") if c.text)
-
-            version_str = " ".join(filter(None, [product, version])).strip()
-
-            ws_services.append([ip, hostname, portid, protocol, service_name, version_str,
-                                encrypted, detection, cpe_str, extra])
-            open_ports.append(f"{portid}/{protocol}")
-            if portid.isdigit():
-                confirmed_portids.add(int(portid))
-            total_ports += 1
-
-        host_row = [ip, hostname, len(open_ports)]
-        if show_unconfirmed:
-            # Ports masscan reported open that nmap could not confirm -- a
-            # rate-limiting / tarpit / flaky-host signal, not a service.
-            unconfirmed = sorted(set(masscan_ports.get(ip, [])) - confirmed_portids)
-            total_unconfirmed += len(unconfirmed)
-            host_row.append(", ".join(str(p) for p in unconfirmed))
-        ws_hosts.append(host_row)
-
-    # Summary sheet
-    scan_info = root.find(".//runstats/finished")
-    scan_time = scan_info.get("timestr", "N/A") if scan_info is not None else "N/A"
-    elapsed = scan_info.get("elapsed", "N/A") if scan_info is not None else "N/A"
-
-    try:
-        total_seconds = int(round(float(elapsed)))
-        hours, remainder = divmod(total_seconds, 3600)
-        minutes, seconds = divmod(remainder, 60)
-        parts = []
-        if hours:
-            parts.append(f"{hours}h")
-        if minutes:
-            parts.append(f"{minutes}m")
-        parts.append(f"{seconds}s")
-        scan_duration = " ".join(parts)
-    except (ValueError, TypeError):
-        scan_duration = elapsed
-
-    summary_data = [
-        ["Metric", "Value"],
-        ["Total Hosts Scanned", len(root.findall(".//host"))],
-        ["Hosts Up", hosts_up],
-        ["Total Open Ports", total_ports],
-    ]
-    if show_unconfirmed:
-        summary_data.append(["Unconfirmed Ports (masscan-only)", total_unconfirmed])
-    summary_data += [
-        ["Scan Date", scan_time],
-        ["Scan Duration", scan_duration],
-    ]
-    for row in summary_data:
-        ws_summary.append(row)
-
-    # Formatting
-    bold = Font(bold=True)
-    for ws in [ws_hosts, ws_services, ws_summary]:
-        for cell in ws[1]:
-            cell.font = bold
-        ws.freeze_panes = "A2"
-
-        for col_idx in range(1, ws.max_column + 1):
-            max_len = 0
-            for row in ws.iter_rows(min_col=col_idx, max_col=col_idx):
-                for cell in row:
-                    if cell.value:
-                        max_len = max(max_len, len(str(cell.value)))
-            ws.column_dimensions[get_column_letter(col_idx)].width = min(max_len + 2, 50)
-
-    wb.save(xlsx_path)
-    logger.info(f"Excel report saved: {xlsx_path}")
-    logger.info(f"  Hosts: {hosts_up} up, Services: {total_ports} open ports")
-
-
 def _scan_protocol(
     protocol: str,
     targets_file: Path,
@@ -716,21 +551,21 @@ def _scan_protocol(
     config: dict,
     logger,
 ) -> bool:
-    """Run one protocol's sweep (masscan) -> service scan (nmap) -> Excel.
+    """Run one protocol's sweep (masscan) -> service scan (nmap).
 
     TCP and UDP share the Phase-0 resolution gate (same targets_file and
-    ip_to_hostnames) but are otherwise independent: separate masscan output,
-    separate nmap outputs, and separate workbooks (port_scan_results.xlsx for
-    TCP, udp_scan_results.xlsx for UDP), so enabling UDP never touches the TCP
-    report. Returns False only on a real failure; a legitimately empty sweep
-    returns True (nothing to scan is not an error).
+    ip_to_hostnames) but are otherwise independent: separate masscan output and
+    separate nmap outputs, so enabling UDP never touches the TCP scan. The nmap
+    XML and the masscan open-port JSON (masscan_{tag}_open_ports.json) are the
+    artifacts stage 10 reads to build the workbook -- this stage no longer writes
+    one. Returns False only on a real failure; a legitimately empty sweep returns
+    True (nothing to scan is not an error).
     """
     scan_cfg = config.get("port_scan", {})
     is_udp = protocol == "udp"
     tag = "udp" if is_udp else "tcp"
     masscan_output = stage_dir / (f"masscan_{tag}_output.json" if is_udp else "masscan_output.json")
     out_prefix = "nmap_udp" if is_udp else "nmap"
-    xlsx_file = stage_dir / ("udp_scan_results.xlsx" if is_udp else "port_scan_results.xlsx")
 
     # Phase 1: masscan port sweep. Its open-ports-per-host IS the discovery --
     # any host with an open port is found, so there is no separate liveness step
@@ -811,12 +646,10 @@ def _scan_protocol(
     if not success:
         return False
 
-    # Phase 3: Convert to Excel
+    # The nmap XML is the deliverable (stage 10 turns it + the masscan JSON and
+    # the gowitness db into report.xlsx). Confirm it was produced.
     xml_path = stage_dir / f"{out_prefix}_results.xml"
-    if xml_path.exists():
-        _nmap_xml_to_excel(str(xml_path), str(xlsx_file), ip_to_hostnames, logger,
-                           masscan_ports=ip_ports)
-    else:
+    if not xml_path.exists():
         logger.error(f"nmap {protocol} XML output not found")
         return False
 
@@ -892,11 +725,11 @@ def run(run_dir: Path, config: dict) -> bool:
     targets_file = stage_dir / "scan_targets.txt"
     write_lines(targets_file, scan_targets)
 
-    # Phases 1-3 per protocol. TCP always runs and writes port_scan_results.xlsx.
-    # UDP is opt-in (port_scan.scan_udp): a SEPARATE masscan sweep over a curated
-    # port list that compiles to its own udp_scan_results.xlsx, reusing the same
-    # resolution gate so there is no second DNS pass. The two are independent, so
-    # UDP runs even when TCP found nothing, and its outcome is combined below.
+    # Sweep + service scan per protocol. TCP always runs. UDP is opt-in
+    # (port_scan.scan_udp): a SEPARATE masscan sweep over a curated port list,
+    # reusing the same resolution gate so there is no second DNS pass. The two
+    # are independent, so UDP runs even when TCP found nothing, and its outcome
+    # is combined below. Stage 10 builds the report from the nmap XML they emit.
     tcp_ok = _scan_protocol(
         "tcp", targets_file, ip_to_hostnames, resolved_ips, cidr_ranges,
         stage_dir, config, logger,

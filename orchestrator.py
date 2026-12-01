@@ -24,6 +24,7 @@ STAGE_ORDER = [
     ("s7_portscan", "stages.s7_port_scan"),
     ("s8_web", "stages.s8_web_analysis"),
     ("s9_extras", "stages.s9_extras"),
+    ("s10_report", "stages.s10_report"),
 ]
 
 STAGE_NAMES = [name for name, _ in STAGE_ORDER]

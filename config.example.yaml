@@ -201,8 +201,8 @@ port_scan:
   # port-unreachable, which the kernel rate-limits), heavily filtered at network
   # edges, and only reliable on ports masscan/nmap carry probe payloads for. When
   # enabled it runs as a SEPARATE masscan sweep over the curated udp_ports list
-  # (never the full 65k range) and compiles to its OWN report,
-  # udp_scan_results.xlsx -- the TCP report (port_scan_results.xlsx) is untouched.
+  # (never the full 65k range); stage 10 renders its results as a separate
+  # "UDP Services" sheet in report.xlsx (no web analysis for UDP).
   # It reuses the same resolution gate as the TCP sweep, so there is no second
   # DNS pass. NOTE: no-open-UDP does NOT mean no UDP services -- a service whose
   # probe payload masscan/nmap lack is silently missed. NOTE: the UDP nmap scan
