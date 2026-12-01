@@ -42,7 +42,7 @@ By now you should have realized this is a slopped together monolithic python scr
 
 usage: run.sh [-h] [--config CONFIG] [--date DATE] [--from-stage {s1_seeds,s2_asn,s3_rdns,s4_rwhois,s5_cleanup,s6_subdomains,s7_portscan,s8_web,s9_extras}]
                        [--only {s1_seeds,s2_asn,s3_rdns,s4_rwhois,s5_cleanup,s6_subdomains,s7_portscan,s8_web,s9_extras}] [--through {s1_seeds,s2_asn,s3_rdns,s4_rwhois,s5_cleanup,s6_subdomains,s7_portscan,s8_web,s9_extras}]
-                       [--review-mode {halt,auto}] [--force] [--rdns-mode {api,bulk}]
+                       [--review-mode {halt,auto}] [--force]
 
 Auto-Scout - External Asset Enumeration Pipeline
 
@@ -59,9 +59,9 @@ options:
   --review-mode {halt,auto}
                         Override review gate behavior
   --force               Re-run even completed stages, wiping each stage's dir first (approved files and resume progress included) for a clean-slate run
-  --rdns-mode {api,bulk}
-                        s3 reverse-DNS backend: 'api' (per-IP THC API, default) or 'bulk' (local DuckDB query over THC's bulk parquet; requires reverse_dns.bulk.parquet_path)
 ```
+
+The s3 reverse-DNS backend (`api` vs `bulk`) is selected via `reverse_dns.mode` in the config, not a flag.
 
 ### Usage
 
@@ -72,7 +72,6 @@ options:
 ./run.sh --only s7_portscan            # run a single stage
 ./run.sh --through s5_cleanup          # run stages 1 through N
 ./run.sh --review-mode auto            # unattended: auto-approve all review gates
-./run.sh --rdns-mode bulk              # stage 3 via offline snapshot instead of the live API
 ./run.sh --force                       # re-run even completed stages from a clean slate
 ```
 
@@ -129,7 +128,7 @@ Downloads the [asndb.network](https://asndb.network) datasets, matches `corporat
 **Review gate:** `asns_review.json` lists each matched ASN (`"include": true`); set `false` to drop one, save as `asns_approved.json`. **Output:** `ip_ranges.txt`.
 
 ### Stage 3: Reverse DNS (`s3_rdns`)
-Finds domains hosted on the stage-2 IP ranges via [ip.thc.org](https://ip.thc.org). Two modes are avaialable via (`--rdns-mode`): `api` (default, uses the rate-limited web API) or `bulk` (analyzes an offline archive file — see [Bulk reverse DNS](#bulk-reverse-dns-optional)).
+Finds domains hosted on the stage-2 IP ranges via [ip.thc.org](https://ip.thc.org). Two modes are available via `reverse_dns.mode` in the config: `api` (default, uses the rate-limited web API) or `bulk` (analyzes an offline archive file — see [Bulk reverse DNS](#bulk-reverse-dns-optional)).
 **Review gate:** `domains_review.txt`, pre-filtered against the exclusion patterns and out-of-scope domains → save as `domains_approved.txt`.
 
 ### Stage 4: Reverse WHOIS (`s4_rwhois`)
@@ -187,8 +186,8 @@ Stage 3's default API is rate-limited. For querying big ranges, it makes more se
 curl https://install.duckdb.org | sh
 curl -L -C - -o rdns.parquet.gz '<huggingface-link>'
 gunzip rdns.parquet.gz
-# 4. set reverse_dns.bulk.parquet_path in config.yaml, then:
-./run.sh --rdns-mode bulk
+# 4. set reverse_dns.mode: "bulk" and reverse_dns.bulk.parquet_path in config.yaml, then:
+./run.sh
 ```
 
 - **Disk:** budget ~130GB free during decompression (snapshot ~51GB, uncompressed ~79GB)

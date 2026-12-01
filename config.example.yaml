@@ -43,6 +43,9 @@ asn_discovery:
   ip_dat_url: "https://asndb.network/get/latest/ip.dat"
 
 reverse_dns:
+  # s3 reverse-DNS backend: "api" (per-IP THC API) or "bulk" (local DuckDB
+  # query over THC's bulk parquet; requires reverse_dns.bulk.parquet_path).
+  mode: "api"
   base_url: "https://ip.thc.org"
   page_size: 100
   request_delay_seconds: 2.0   # matches THC's 0.5 req/s refill (1 per 2s)
