@@ -140,7 +140,7 @@ Runs BBOT subdomain enumeration against every domain in `domains_final.txt`, in 
 1. **Resolution gate** — drops non-host labels (underscore/service records like `_dmarc`, `_acme-challenge`, and `_wildcard` cert-transparency artifact), resolves the remaining names to IPs (parallel `dig`), and folds in the stage-2 CIDR ranges. Filtered/unresolved names are logged to `resolution_gate.json`.
 2. **masscan** — sweeps ports across all target IPs (all 65,535 in `full` mode; top-N in `top-ports`). Its open-ports-per-host results *are* the discovery, so a host whose only open port is uncommon isn't missed, and partial output from an interrupted scan is salvaged.
 3. **nmap** — service/version scan run per-host on the ports masscan found open, grouped by port-set and sharded into batches, with a per-host timeout so one slow host can't stall a batch. Hosts reporting more than `max_open_ports_per_host` open (likely firewall/LB/tarpit) are logged to `filtered_hosts.json` and skipped. Each IP is scanned via one representative hostname so nmap records the name natively; the full name-per-IP map is kept in `ip_hostname_map.json`.
-4. Merges the per-batch nmap XML output into an Excel workbook (Hosts / Services / Summary).
+4. Merges the per-batch nmap XML output into an Excel workbook (Hosts / Services / Summary). The Services sheet flags **Encrypted** services (nmap `tunnel="ssl"`), the **CPE** platform strings (the join key to CVE data), and **Detection** quality (`probe` = actively fingerprinted vs `table` = guessed from the port number, with nmap's 0–10 confidence). The Hosts sheet and Summary carry an **Unconfirmed (masscan)** count — ports masscan saw open that nmap couldn't confirm (rate-limiting / tarpit / flaky-host signal).
 
 Re-running clears stale nmap artifacts but reuses a completed masscan sweep and its resolution map (`reuse_masscan`), so a run that died in the nmap phase resumes without repeating the hours-long scan; `--force` forces a clean slate. If masscan is unavailable, nmap does discovery itself (slower).
 **Output:** `port_scan_results.xlsx` + the JSON/text artifacts above.
@@ -175,6 +175,22 @@ gunzip rdns.parquet.gz
 
 - **Disk:** budget ~130GB free during decompression (snapshot ~51GB, uncompressed ~79GB)
 - `ip`/`domain` columns auto-detect from the schema; override via `reverse_dns.bulk.{ip,domain}_column` if detection fails.
+
+## Roadmap / future ideas
+
+Backlog of report/data enrichments, grouped by collection cost. Not yet built — captured here so they don't get lost.
+
+**Surface data we already collect**
+- **Web analysis in the report** — fold gowitness's sqlite (HTTP status, page title, final redirect URL, response headers, detected technologies, TLS cert) into a "Web" sheet keyed on IP+port. Turns the report from a port inventory into a triage list ("443 open" → "443 → Citrix login, 200").
+- **Ownership attribution per host** — carry ASN / network owner / org (from s2/s3/s4) onto the Hosts sheet so results group by "their cloud" vs "odd colo ASN".
+- **HTTP security-header hygiene** — derive HSTS/CSP presence and `Server`/`X-Powered-By` version leakage from headers gowitness already captures.
+- **TLS certificate metadata** — issuer, expiry, SANs (often leak extra scope), self-signed flag.
+
+**New collection**
+- **Run-to-run diff** — run dirs are date-partitioned; diff against the previous run to report new hosts / newly-opened ports / changed service versions. The delta is usually what you actually act on, and turns a one-off scan into a monitor.
+- **Default-credential / known-login surface tagging** — classify (not brute-force) services and page titles that commonly ship with default creds (iLO/iDRAC, Jenkins, admin panels).
+- **nmap NSE scripts** — add a curated safe set (`-sC`, `ssl-cert`, `http-title`, `banner`) for structured banners/certs, including non-HTTP ports.
+- **Per-host risk/priority score** — roll cleartext services, version leakage, exposed admin panels, cert age, and odd ASN into one sortable column so the handful of hosts worth looking at sort to the top.
 
 ## Gotchas
 
