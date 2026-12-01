@@ -541,7 +541,8 @@ def _run_nmap_jobs(
     return True
 
 
-def _nmap_xml_to_excel(xml_path: str, xlsx_path: str, ip_hostname_map: dict[str, list[str]], logger):
+def _nmap_xml_to_excel(xml_path: str, xlsx_path: str, ip_hostname_map: dict[str, list[str]], logger,
+                       masscan_ports: "dict[str, list[int]] | None" = None):
     from openpyxl import Workbook
     from openpyxl.styles import Font, Alignment
     from openpyxl.utils import get_column_letter
@@ -554,12 +555,20 @@ def _nmap_xml_to_excel(xml_path: str, xlsx_path: str, ip_hostname_map: dict[str,
     # Sheet 1: Hosts
     ws_hosts = wb.active
     ws_hosts.title = "Hosts"
+    # The masscan-vs-nmap delta columns only make sense when a masscan sweep
+    # fed the scan (the fallback path does discovery in nmap itself).
+    show_unconfirmed = masscan_ports is not None
+    masscan_ports = masscan_ports or {}
+
     host_headers = ["IP Address", "Hostname", "Open Ports"]
+    if show_unconfirmed:
+        host_headers.append("Unconfirmed (masscan)")
     ws_hosts.append(host_headers)
 
     # Sheet 2: Services
     ws_services = wb.create_sheet("Services")
-    svc_headers = ["IP Address", "Hostname", "Port", "Protocol", "Service", "Version", "Extra Info"]
+    svc_headers = ["IP Address", "Hostname", "Port", "Protocol", "Service", "Version",
+                   "Encrypted", "Detection", "CPE", "Extra Info"]
     ws_services.append(svc_headers)
 
     # Sheet 3: Summary
@@ -567,6 +576,7 @@ def _nmap_xml_to_excel(xml_path: str, xlsx_path: str, ip_hostname_map: dict[str,
 
     hosts_up = 0
     total_ports = 0
+    total_unconfirmed = 0
 
     for host in root.findall(".//host"):
         addr_elem = host.find("address[@addrtype='ipv4']")
@@ -588,6 +598,7 @@ def _nmap_xml_to_excel(xml_path: str, xlsx_path: str, ip_hostname_map: dict[str,
             hosts_up += 1
 
         open_ports = []
+        confirmed_portids = set()
         for port in host.findall(".//port"):
             port_state_elem = port.find("state")
             port_state = port_state_elem.get("state", "") if port_state_elem is not None else ""
@@ -603,19 +614,43 @@ def _nmap_xml_to_excel(xml_path: str, xlsx_path: str, ip_hostname_map: dict[str,
             product = ""
             version = ""
             extra = ""
+            encrypted = ""
+            detection = ""
+            cpe_str = ""
             if service_elem is not None:
                 service_name = service_elem.get("name", "")
                 product = service_elem.get("product", "")
                 version = service_elem.get("version", "")
                 extra = service_elem.get("extrainfo", "")
+                # nmap marks TLS/opportunistic-TLS services with tunnel="ssl".
+                if service_elem.get("tunnel", "") == "ssl":
+                    encrypted = "Yes"
+                # method="probe" = actively fingerprinted; "table" = guessed from
+                # the port number. conf is nmap's 0-10 confidence.
+                method = service_elem.get("method", "")
+                conf = service_elem.get("conf", "")
+                if method:
+                    detection = f"{method} ({conf}/10)" if conf else method
+                # CPE platform strings -- the join key to CVE data.
+                cpe_str = "; ".join(c.text for c in service_elem.findall("cpe") if c.text)
 
             version_str = " ".join(filter(None, [product, version])).strip()
 
-            ws_services.append([ip, hostname, portid, protocol, service_name, version_str, extra])
+            ws_services.append([ip, hostname, portid, protocol, service_name, version_str,
+                                encrypted, detection, cpe_str, extra])
             open_ports.append(f"{portid}/{protocol}")
+            if portid.isdigit():
+                confirmed_portids.add(int(portid))
             total_ports += 1
 
-        ws_hosts.append([ip, hostname, len(open_ports)])
+        host_row = [ip, hostname, len(open_ports)]
+        if show_unconfirmed:
+            # Ports masscan reported open that nmap could not confirm -- a
+            # rate-limiting / tarpit / flaky-host signal, not a service.
+            unconfirmed = sorted(set(masscan_ports.get(ip, [])) - confirmed_portids)
+            total_unconfirmed += len(unconfirmed)
+            host_row.append(", ".join(str(p) for p in unconfirmed))
+        ws_hosts.append(host_row)
 
     # Summary sheet
     scan_info = root.find(".//runstats/finished")
@@ -641,6 +676,10 @@ def _nmap_xml_to_excel(xml_path: str, xlsx_path: str, ip_hostname_map: dict[str,
         ["Total Hosts Scanned", len(root.findall(".//host"))],
         ["Hosts Up", hosts_up],
         ["Total Open Ports", total_ports],
+    ]
+    if show_unconfirmed:
+        summary_data.append(["Unconfirmed Ports (masscan-only)", total_unconfirmed])
+    summary_data += [
         ["Scan Date", scan_time],
         ["Scan Duration", scan_duration],
     ]
@@ -775,7 +814,8 @@ def _scan_protocol(
     # Phase 3: Convert to Excel
     xml_path = stage_dir / f"{out_prefix}_results.xml"
     if xml_path.exists():
-        _nmap_xml_to_excel(str(xml_path), str(xlsx_file), ip_to_hostnames, logger)
+        _nmap_xml_to_excel(str(xml_path), str(xlsx_file), ip_to_hostnames, logger,
+                           masscan_ports=ip_ports)
     else:
         logger.error(f"nmap {protocol} XML output not found")
         return False

@@ -197,6 +197,97 @@ def test_port_set_grouping():
     assert groups[(48291,)] == ["2.2.2.2"]  # unnamed -> scanned by IP
 
 
+_SAMPLE_NMAP_XML = """<?xml version="1.0"?>
+<nmaprun>
+ <host>
+  <status state="up"/>
+  <address addr="1.1.1.1" addrtype="ipv4"/>
+  <ports>
+   <port protocol="tcp" portid="80"><state state="open"/>
+     <service name="http" method="table" conf="3"/></port>
+   <port protocol="tcp" portid="443"><state state="open"/>
+     <service name="https" product="nginx" version="1.18" tunnel="ssl" method="probe" conf="10">
+       <cpe>cpe:/a:nginx:nginx:1.18</cpe></service></port>
+   <port protocol="tcp" portid="22"><state state="closed"/>
+     <service name="ssh"/></port>
+  </ports>
+ </host>
+ <runstats><finished timestr="Mon Jan 1 00:00:00 2026" elapsed="3725.00"/></runstats>
+</nmaprun>
+"""
+
+
+def _load_sheets(xlsx_path):
+    from openpyxl import load_workbook
+    wb = load_workbook(xlsx_path)
+    out = {}
+    for name in wb.sheetnames:
+        ws = wb[name]
+        # openpyxl reads a blank cell back as None; a blank in the report reads
+        # as "" to a user, so normalize for stable assertions.
+        out[name] = [[("" if c.value is None else c.value) for c in row]
+                     for row in ws.iter_rows()]
+    return out
+
+
+def test_excel_service_columns_and_masscan_delta():
+    try:
+        import openpyxl  # noqa: F401
+    except ImportError:
+        print("SKIP test_excel_service_columns_and_masscan_delta (openpyxl absent)")
+        return
+    xml = _write("nmap_results.xml", _SAMPLE_NMAP_XML)
+    xlsx = str(Path(xml).parent / "out.xlsx")
+    # masscan saw 8080 that nmap never confirmed -> it's the unconfirmed delta.
+    s7._nmap_xml_to_excel(xml, xlsx, {"1.1.1.1": ["a.example.com"]}, _LOG,
+                          masscan_ports={"1.1.1.1": [80, 443, 8080]})
+    sheets = _load_sheets(xlsx)
+
+    svc_hdr = sheets["Services"][0]
+    assert svc_hdr == ["IP Address", "Hostname", "Port", "Protocol", "Service",
+                       "Version", "Encrypted", "Detection", "CPE", "Extra Info"], svc_hdr
+    # Only the two open ports are listed; the closed 22 is dropped.
+    svc_rows = {r[2]: r for r in sheets["Services"][1:]}
+    assert set(svc_rows) == {"443", "80"}, svc_rows
+    enc = svc_rows["443"][svc_hdr.index("Encrypted")]
+    det = svc_rows["443"][svc_hdr.index("Detection")]
+    cpe = svc_rows["443"][svc_hdr.index("CPE")]
+    assert enc == "Yes", enc
+    assert det == "probe (10/10)", det
+    assert cpe == "cpe:/a:nginx:nginx:1.18", cpe
+    # Plain http: not encrypted, guessed from the port table.
+    assert svc_rows["80"][svc_hdr.index("Encrypted")] == "", svc_rows["80"]
+    assert svc_rows["80"][svc_hdr.index("Detection")] == "table (3/10)", svc_rows["80"]
+
+    host_hdr = sheets["Hosts"][0]
+    assert host_hdr == ["IP Address", "Hostname", "Open Ports", "Unconfirmed (masscan)"], host_hdr
+    host_row = sheets["Hosts"][1]
+    assert host_row[host_hdr.index("Open Ports")] == 2, host_row
+    assert host_row[host_hdr.index("Unconfirmed (masscan)")] == "8080", host_row
+
+    summary = {r[0]: r[1] for r in sheets["Summary"][1:]}
+    assert summary["Total Open Ports"] == 2, summary
+    assert summary["Unconfirmed Ports (masscan-only)"] == 1, summary
+    assert summary["Scan Duration"] == "1h 2m 5s", summary
+
+
+def test_excel_omits_delta_without_masscan():
+    try:
+        import openpyxl  # noqa: F401
+    except ImportError:
+        print("SKIP test_excel_omits_delta_without_masscan (openpyxl absent)")
+        return
+    xml = _write("nmap_results.xml", _SAMPLE_NMAP_XML)
+    xlsx = str(Path(xml).parent / "out2.xlsx")
+    # Fallback path (no masscan) passes masscan_ports=None -> no delta columns.
+    s7._nmap_xml_to_excel(xml, xlsx, {}, _LOG, masscan_ports=None)
+    sheets = _load_sheets(xlsx)
+    assert sheets["Hosts"][0] == ["IP Address", "Hostname", "Open Ports"], sheets["Hosts"][0]
+    assert all(r[0] != "Unconfirmed Ports (masscan-only)" for r in sheets["Summary"]), sheets["Summary"]
+    # Service columns are unconditional.
+    assert "Encrypted" in sheets["Services"][0]
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0
