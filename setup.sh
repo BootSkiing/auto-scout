@@ -89,7 +89,9 @@ fi
 # Chrome/Chromium (required by gowitness)
 echo "[4/6] Checking Chrome/Chromium..."
 CHROME_BIN=""
-for bin in google-chrome chromium-browser chromium chrome; do
+# google-chrome-stable (the .deb) first: on Ubuntu `chromium`/`chromium-browser`
+# is a snap, whose private /tmp breaks gowitness's temp-dir redirection in s8.
+for bin in google-chrome-stable google-chrome chromium-browser chromium chrome; do
     if command -v "$bin" &>/dev/null; then
         CHROME_BIN="$bin"
         break

@@ -175,6 +175,12 @@ def run(run_dir: Path, config: dict) -> bool:
     threads = web_config.get("gowitness_threads", 10)
     timeout = web_config.get("gowitness_timeout", 15)
     chunk_size = web_config.get("gowitness_chunk_size", 1000)
+    # Explicit Chrome binary for gowitness. Prefer a non-snap Chrome/Chromium:
+    # a snap browser runs in its own mount namespace with a private /tmp, so it
+    # ignores the TMPDIR we set below and dumps its per-launch profiles back onto
+    # the system tmpfs (which exhausts its inodes). Empty = let gowitness
+    # auto-detect (fine when no snap browser is installed).
+    chrome_path = str(web_config.get("gowitness_chrome_path", "") or "").strip()
     # Per-chunk wrapper timeout. Each gowitness invocation handles up to
     # chunk_size URLs; the default leaves margin over the worst case
     # (chunk_size / threads * timeout). A chunk that overruns is dropped without
@@ -204,6 +210,16 @@ def run(run_dir: Path, config: dict) -> bool:
     _reclaim_chrome_tmp(chrome_tmp, logger)
     scan_env = {**os.environ, "TMPDIR": str(chrome_tmp)}
 
+    if chrome_path:
+        if Path(chrome_path).exists():
+            logger.info(f"Using Chrome binary: {chrome_path}")
+        else:
+            # Don't hard-fail: gowitness may still auto-detect a working browser.
+            logger.warning(
+                f"Configured gowitness_chrome_path '{chrome_path}' not found; "
+                f"falling back to gowitness auto-detection (may pick a snap browser)"
+            )
+
     # _extract_web_targets returns a sorted list, so chunking is deterministic
     # across re-runs: chunk i always holds the same URLs, which is what makes the
     # per-chunk .done markers a valid resume key for the same run dir.
@@ -232,6 +248,8 @@ def run(run_dir: Path, config: dict) -> bool:
             "--threads", str(threads),
             "--timeout", str(timeout),
         ]
+        if chrome_path and Path(chrome_path).exists():
+            cmd += ["--chrome-path", chrome_path]
         logger.info(f"Chunk {i + 1}/{len(chunks)}: {len(chunk_urls)} targets...")
         result = run_command(cmd, timeout=scan_timeout, logger=logger, env=scan_env)
 

@@ -239,6 +239,13 @@ web_analysis:
     - 9443
   gowitness_threads: 10
   gowitness_timeout: 15
+  # Path to the Chrome/Chromium binary gowitness drives. Prefer a non-snap
+  # install (e.g. the google-chrome-stable .deb): a snap browser uses a private
+  # /tmp that ignores TMPDIR, so its per-launch profiles pile up on the system
+  # tmpfs and exhaust its inodes mid-scan. The pipeline points TMPDIR at the run
+  # volume and cleans up per chunk, which only works with a non-snap browser.
+  # Leave empty to let gowitness auto-detect (fine when no snap browser exists).
+  gowitness_chrome_path: /usr/bin/google-chrome-stable
   # Targets per gowitness invocation. The scan is split into chunks so a run
   # killed/timed out mid-scan resumes only its unfinished chunks on re-run
   # (same --date), reusing the incremental db and screenshots.

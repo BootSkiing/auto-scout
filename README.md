@@ -79,7 +79,15 @@ options:
 ## Setup
 
 ```bash
-sudo apt update && sudo apt install -y python3 python3-pip python3-venv pipx nmap masscan chromium-browser
+sudo apt update && sudo apt install -y python3 python3-pip python3-venv pipx nmap masscan
+
+# gowitness (stage 8) needs a Chrome/Chromium binary. Prefer the non-snap
+# google-chrome .deb: on Ubuntu `apt install chromium-browser` is a snap, whose
+# private /tmp defeats s8's temp-dir cleanup and exhausts the system tmpfs's
+# inodes mid-scan (set web_analysis.gowitness_chrome_path to the binary below).
+wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+sudo apt install -y ./google-chrome-stable_current_amd64.deb   # -> /usr/bin/google-chrome-stable
+
 git clone https://github.com/BootSkiing/auto-scout && cd auto-scout
 python3 -m venv . && source bin/activate
 ./setup.sh                             # installs deps, bbot (pipx), gowitness; creates seed templates
