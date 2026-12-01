@@ -155,6 +155,8 @@ def run(run_dir: Path, config: dict) -> bool:
                     logger.info(f"Parking check progress: {done}/{len(all_domains)}")
 
         save_json(stage_dir / "parking_check.json", parking_results)
+        if parked_domains:
+            write_lines(stage_dir / "parked_domains.txt", sorted(parked_domains))
         logger.info(f"Parked domains detected: {len(parked_domains)}")
 
         all_domains = [d for d in all_domains if d not in parked_domains]
