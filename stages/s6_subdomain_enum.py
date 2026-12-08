@@ -247,7 +247,7 @@ def run(run_dir: Path, config: dict) -> bool:
 
     logger.info(f"Running passive subdomain enumeration against {len(domains)} domains")
 
-    batch_size = config.get("subdomain_enum", {}).get("batch_size", 20)
+    batch_size = config.get("subdomain_enum", {}).get("batch_size", 60)
     timeout_minutes = config.get("subdomain_enum", {}).get("timeout_minutes", 120)
     bbot_output_dir = stage_dir / "bbot_output"
     bbot_output_dir.mkdir(exist_ok=True)

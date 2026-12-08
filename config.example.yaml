@@ -142,7 +142,11 @@ subdomain_enum:
   # Re-enable bbot's wayback (archive.org) module. Off by default because it is
   # slow and rate-limited for little subdomain yield; turn on for extra coverage.
   enable_wayback: false
-  batch_size: 20
+  # Domains per bbot scan. Larger batches amortize bbot's fixed per-scan
+  # cold-start (module load, resolver setup) over more domains and spawn fewer
+  # processes. Keep it well under what timeout_minutes can finish -- a timed-out
+  # batch SIGKILLs the whole bbot scan and loses every domain in it.
+  batch_size: 60
   timeout_minutes: 120
 
 port_scan:
