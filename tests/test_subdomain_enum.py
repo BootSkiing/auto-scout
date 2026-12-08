@@ -15,6 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import stages.s6_subdomain_enum as s6
+from lib.utils import filter_excluded
 
 _LOG = logging.getLogger("test")
 
@@ -142,12 +143,31 @@ def test_group_by_registrable_fallback_when_no_apex_matches():
 def test_group_by_registrable_fallback_is_suffix_aware():
     # No apex match, but the name sits under a multi-label public suffix -> the
     # fallback must yield <label>.<suffix>, not the bare suffix (the com.hk/co.uk
-    # residue of the com.cn bug). tdameritrade.com.hk was not an input apex here.
+    # residue of the com.cn bug). example-brand.com.hk was not an input apex here.
     grouped = s6._group_by_registrable(
-        ["www.tdameritrade.com.hk", "imap.123-reg.co.uk"], apexes=set())
+        ["www.example-brand.com.hk", "imap.example-reg.co.uk"], apexes=set())
     assert "com.hk" not in grouped and "co.uk" not in grouped, grouped
-    assert grouped["tdameritrade.com.hk"] == ["www.tdameritrade.com.hk"], grouped
-    assert grouped["123-reg.co.uk"] == ["imap.123-reg.co.uk"], grouped
+    assert grouped["example-brand.com.hk"] == ["www.example-brand.com.hk"], grouped
+    assert grouped["example-reg.co.uk"] == ["imap.example-reg.co.uk"], grouped
+
+
+def test_excluded_patterns_drop_edge_cname_targets():
+    # The s6 regex-exclusion pass (cleanup.excluded_domain_patterns, via
+    # filter_excluded). s6 discovers CDN/edge CNAME targets -- e.g. load-balancer
+    # hostnames under *.akadns.net -- that never pass through s5's filter and that
+    # Scope's seeded blocklist can't catch. They must be dropped before s7/s8;
+    # a real in-scope subdomain under a seeded apex must survive.
+    patterns = [r"\.akadns\.net$", r"\.cloudfront\.net$"]
+    subs = [
+        "wlb.app.example.com.akadns.net",   # edge CNAME target -> dropped
+        "d123.cloudfront.net",              # CDN endpoint        -> dropped
+        "www.example.com",                  # real asset          -> kept
+        "api.example.com",                  # real asset          -> kept
+    ]
+    kept, removed = filter_excluded(subs, patterns)
+    assert sorted(removed) == [
+        "d123.cloudfront.net", "wlb.app.example.com.akadns.net"], removed
+    assert kept == ["www.example.com", "api.example.com"], kept
 
 
 if __name__ == "__main__":

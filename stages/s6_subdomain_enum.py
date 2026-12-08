@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from lib.config import load_config, get_run_dir, get_stage_dir
 from lib.logging_setup import setup_logging
-from lib.utils import read_lines, write_lines, deduplicate_domains, run_command, clean_stage_dir, save_json
+from lib.utils import read_lines, write_lines, deduplicate_domains, run_command, clean_stage_dir, save_json, filter_excluded
 from lib.scope import Scope
 
 
@@ -324,6 +324,25 @@ def run(run_dir: Path, config: dict) -> bool:
     scope = Scope(config)
     all_subdomains, removed_oos = scope.filter_domains(all_subdomains)
     scope.record(stage_dir, "domains", "post", removed_oos, logger)
+
+    # Also drop subdomains matching the CDN/edge regex exclusions. s5 applies
+    # cleanup.excluded_domain_patterns to the s3/s4 domains, but s6 discovers new
+    # names that never pass through s5's filter -- chiefly third-party CDN/edge
+    # CNAME targets (e.g. *.akadns.net load balancers) that Scope's seeded
+    # blocklist can't catch. Without this they flow into s7/s8 as out-of-scope
+    # edge infra. Record removals like every other dropped-item audit.
+    exclusion_patterns = config.get("cleanup", {}).get("excluded_domain_patterns", [])
+    if exclusion_patterns:
+        all_subdomains, pattern_removed = filter_excluded(all_subdomains, exclusion_patterns)
+        if pattern_removed:
+            save_json(stage_dir / "excluded_patterns_removed.json", {
+                "count": len(pattern_removed),
+                "removed": sorted(pattern_removed),
+            })
+            logger.info(
+                f"Removed {len(pattern_removed)} subdomains matching "
+                f"cleanup.excluded_domain_patterns; see excluded_patterns_removed.json"
+            )
 
     write_lines(output_file, all_subdomains)
 
