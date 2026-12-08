@@ -118,6 +118,17 @@ cleanup:
     - '\.domaincontrol\.com$'
   parking_check_timeout: 5
   parking_check_threads: 20
+  # DNS-liveness filter: before the parking HTTP check, drop apexes whose DNS
+  # zone does not exist (no NS AND no A AND no MX from an authoritative answer --
+  # the NXDOMAIN-class dead typo/defensive registrations that otherwise flow into
+  # the subdomain-enum stage and cost a full bbot scan each for zero yield). A
+  # non-delegated zone cannot have subdomains, so nothing real is lost; a mail-
+  # only, A-only, or delegated-but-empty zone is KEPT, as is any seed domain, and
+  # a resolver timeout/SERVFAIL is treated as live (never dropped on flakiness).
+  # Removals are audited to dead_domains.json. Set false to scan every domain.
+  dns_liveness_check: true
+  dns_liveness_timeout: 3      # seconds per dig query
+  dns_liveness_threads: 40
 
 subdomain_enum:
   bbot_flags:

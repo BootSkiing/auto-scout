@@ -19,12 +19,16 @@ roughly by impact. Check items off as they land.
 
 ## Runtime (the two multi-day stages — ~96% of wall clock)
 
-- [ ] **s6 subdomains (~81.5 h).** Full bbot `subdomain-enum` with API modules
-  (shodan/virustotal/censys) runs over all ~5,120 apexes, including large volumes
-  of defensive/typo registrations (`thinkoroswim.com`, `cryptoexample.xyz`,
-  `howchucksucks.com`, `tdacharitable.sucks`, …) that mostly don't even resolve.
-  Consider a cheap passive/DNS-only pass over the bulk and reserve API modules for
-  seed apexes + domains with live DNS; or pre-filter to resolving registered domains.
+- [x] **s6 subdomains (~81.5 h) — dead-zone pre-filter landed.** s5 now runs a
+  DNS-liveness check (`cleanup.dns_liveness_check`) and drops apexes whose zone
+  doesn't exist (no NS/A/MX from a clean answer), auditing them to
+  `dead_domains.json`. On the 2026-12-01 data ~42% of the HTTP-unreachable bulk
+  were such dead zones. Seeds and resolver-flaky domains are always kept.
+- [ ] **s6 subdomains — provenance tiering (follow-up, the bigger cut).** The
+  liveness filter keeps delegated-but-empty defensive regs (e.g. `cryptoexample.xyz`),
+  which still cost a full API-backed bbot scan for ~zero yield. Preserve s3/s4
+  provenance through s5's merge and run a deep API `subdomain-enum` for seeds +
+  reverse-DNS domains, a fast DNS-only pass for the reverse-WHOIS bulk.
 - [ ] **s7 masscan (~41.5 h of s7's 43.7 h).** `scan_mode: full` sweeps all 65,535
   ports over ~42k IPs (58 CIDRs) + 3,726 resolved IPs at `masscan_rate: 40000`,
   `retries=1`. Almost all real findings are 80/443 (+ a WebLogic cluster on
@@ -38,10 +42,10 @@ roughly by impact. Check items off as they land.
   Cloudflare alt-port fingerprint (2052/2053/2082/2083/2086/2087/2095/2096/8880);
   web stage returned 484× HTTP 530 + 520/521 (Cloudflare origin-unreachable) and
   1,844× 403. Add detection/filtering for CDN-fronted IPs.
-- [ ] **Add `akadns.net` and `akamaihd.net` to the exclusion list.** s6 harvested
-  these as apex domains (`akadns.net` → 100 Akamai GSLB names like
-  `wlb.*.scottrade.com.akadns.net`). `akamai.net`/`akamaiedge.net` are already
-  excluded; these two slipped through.
+- [x] **`akadns.net` / `akamaihd.net` exclusions — already in current config.**
+  Both are in `config.example.yaml` `cleanup.excluded_domain_patterns` now; the
+  2026-12-01 run used an older config, which is why they leaked in that report.
+  No code change needed — just re-run with current config.
 - [ ] **Public-suffix bug in s6 registered-domain extraction.** `com.cn` is grouped
   as an apex with 49 subdomains in `subdomains_by_domain.json` — the extractor is
   taking the PSL suffix instead of the real registrable domain for `*.com.cn`.
