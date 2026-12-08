@@ -344,6 +344,84 @@ def test_load_web_results_empty_and_missing():
     assert rpt._load_web_results(missing, _LOG) == {}  # read-only open fails -> {}
 
 
+# --- stage 9 extras: DNS Checks + Dorks sheets -------------------------------
+
+_SAMPLE_DNS_CHECKS = [
+    {
+        "domain": "good.example.com",
+        "spf": {"has_spf": True, "spf_record": "v=spf1 -all", "issues": []},
+        "dmarc": {"has_dmarc": True, "dmarc_record": "v=DMARC1; p=reject", "issues": []},
+        "dkim": {"has_dkim": True, "selectors_found": ["google", "selector1"], "issues": []},
+        "total_issues": 0,
+        "all_issues": [],
+    },
+    {
+        "domain": "bad.example.com",
+        "spf": {"has_spf": False, "spf_record": None, "issues": ["No SPF record found"]},
+        "dmarc": {"has_dmarc": False, "dmarc_record": None, "issues": ["No DMARC record found"]},
+        "dkim": {"has_dkim": False, "selectors_found": [], "issues": ["No DKIM records found"]},
+        "total_issues": 3,
+        "all_issues": ["No SPF record found", "No DMARC record found", "No DKIM records found"],
+    },
+]
+
+
+def test_dns_checks_sheet():
+    if not _has_openpyxl():
+        print("SKIP test_dns_checks_sheet (openpyxl absent)")
+        return
+    xml = _write("nmap_results.xml", _SAMPLE_NMAP_XML)
+    xlsx = _tmp("report.xlsx")
+    rpt._write_report(xlsx, xml, {}, _LOG, masscan_tcp=None, web_results=None,
+                      dns_checks=_SAMPLE_DNS_CHECKS)
+    sheets = _load_sheets(xlsx)
+    assert "DNS Checks" in sheets, list(sheets)
+    hdr = sheets["DNS Checks"][0]
+    assert hdr == rpt._DNS_HEADERS, hdr
+    rows = {r[hdr.index("Domain")]: r for r in sheets["DNS Checks"][1:]}
+    assert set(rows) == {"good.example.com", "bad.example.com"}, set(rows)
+
+    good = rows["good.example.com"]
+    assert good[hdr.index("SPF")] == "Yes" and good[hdr.index("DMARC")] == "Yes"
+    assert good[hdr.index("DKIM")] == "Yes"
+    assert good[hdr.index("Issues")] == 0
+    assert good[hdr.index("DKIM Selectors Found")] == "google, selector1"
+    assert good[hdr.index("DMARC Record")] == "v=DMARC1; p=reject"
+
+    bad = rows["bad.example.com"]
+    assert bad[hdr.index("SPF")] == "No" and bad[hdr.index("Issues")] == 3, bad
+    assert "No SPF record found" in bad[hdr.index("Findings")], bad
+    assert bad[hdr.index("SPF Record")] == "", bad  # None -> blank
+
+
+def test_dorks_sheet():
+    if not _has_openpyxl():
+        print("SKIP test_dorks_sheet (openpyxl absent)")
+        return
+    xml = _write("nmap_results.xml", _SAMPLE_NMAP_XML)
+    xlsx = _tmp("report.xlsx")
+    dorks = ["site:example.com filetype:pdf", 'site:example.com inurl:admin OR inurl:login']
+    rpt._write_report(xlsx, xml, {}, _LOG, masscan_tcp=None, web_results=None,
+                      dorks=dorks)
+    sheets = _load_sheets(xlsx)
+    assert "Dorks" in sheets, list(sheets)
+    assert sheets["Dorks"][0] == ["Google Dork Query"], sheets["Dorks"][0]
+    vals = [r[0] for r in sheets["Dorks"][1:]]
+    assert vals == dorks, vals
+
+
+def test_extras_sheets_omitted_when_empty():
+    if not _has_openpyxl():
+        print("SKIP test_extras_sheets_omitted_when_empty (openpyxl absent)")
+        return
+    xml = _write("nmap_results.xml", _SAMPLE_NMAP_XML)
+    xlsx = _tmp("report.xlsx")
+    # Default (no s9 data) -> neither extras sheet is created.
+    rpt._write_report(xlsx, xml, {}, _LOG, masscan_tcp=None, web_results=None)
+    sheets = _load_sheets(xlsx)
+    assert "DNS Checks" not in sheets and "Dorks" not in sheets, list(sheets)
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

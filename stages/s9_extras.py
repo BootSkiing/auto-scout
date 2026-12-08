@@ -175,14 +175,25 @@ def run(run_dir: Path, config: dict) -> bool:
     domains = read_lines(domains_file) if domains_file.exists() else []
     corporations = read_lines(resolve_seed_path(config, "corporations"))
 
-    if extras_config.get("dns_security", True) and domains:
+    # Log every branch decision so an empty stage is never silent: a completed s9
+    # with no output should always be explained by a line here (disabled, or no
+    # input), not left to guesswork after the fact.
+    if not extras_config.get("dns_security", True):
+        logger.info("DNS security check disabled in config (extras.dns_security=false)")
+    elif not domains:
+        logger.warning(f"DNS security check skipped: no domains in {domains_file}")
+    else:
         dns_out = stage_dir / "dns_security.json"
         if dns_out.exists():
             logger.info("DNS security check already completed")
         else:
             _run_dns_security(domains, config, stage_dir, logger)
 
-    if extras_config.get("google_dorks", True) and (domains or corporations):
+    if not extras_config.get("google_dorks", True):
+        logger.info("Google dork generation disabled in config (extras.google_dorks=false)")
+    elif not (domains or corporations):
+        logger.warning("Google dork generation skipped: no domains or corporations")
+    else:
         dorks_out = stage_dir / "dorks.txt"
         if dorks_out.exists():
             logger.info("Google dorks already generated")

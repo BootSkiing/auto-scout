@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from lib.config import load_config, get_run_dir, get_stage_dir
 from lib.logging_setup import setup_logging
-from lib.utils import load_json, clean_stage_dir
+from lib.utils import load_json, clean_stage_dir, read_lines
 # Web-service detection and URL construction are shared with stage 8 so the
 # URLs this stage rebuilds (the join keys into the gowitness db) match exactly
 # the URLs stage 8 probed. Keep that logic in s8 and import it here.
@@ -35,6 +35,10 @@ _DEFAULT_FALLBACK_PORTS = [80, 443, 8080, 8443, 8000, 8888, 9443]
 _WEB_HEADERS = ["URL", "Status", "Title", "Technologies", "Final URL",
                 "Server", "Failed", "Failed Reason"]
 _BLANK_WEB = [""] * len(_WEB_HEADERS)
+
+# Stage 9 (extras) sheets: DNS email-auth posture and Google dork queries.
+_DNS_HEADERS = ["Domain", "SPF", "DMARC", "DKIM", "Issues", "Findings",
+                "SPF Record", "DMARC Record", "DKIM Selectors Found"]
 
 
 def _load_web_results(db_path, logger) -> dict:
@@ -296,11 +300,58 @@ def _add_protocol_sheets(wb, xml_path, ip_hostname_map, logger, *,
     return total_ports
 
 
+def _add_dns_checks_sheet(wb, dns_checks, logger):
+    """Append stage 9's SPF/DMARC/DKIM posture as a 'DNS Checks' sheet.
+
+    `dns_checks` is the list parsed from s9's dns_security.json. Each entry nests
+    spf/dmarc/dkim sub-dicts (see stages/s9_extras.py::_check_dns_security). Degrades
+    to blank cells for any missing field rather than raising.
+    """
+    ws = wb.create_sheet("DNS Checks")
+    ws.append(_DNS_HEADERS)
+
+    with_issues = 0
+    for entry in dns_checks:
+        if not isinstance(entry, dict):
+            continue
+        spf = entry.get("spf") or {}
+        dmarc = entry.get("dmarc") or {}
+        dkim = entry.get("dkim") or {}
+        total = entry.get("total_issues", 0) or 0
+        if total:
+            with_issues += 1
+        ws.append([
+            entry.get("domain", ""),
+            "Yes" if spf.get("has_spf") else "No",
+            "Yes" if dmarc.get("has_dmarc") else "No",
+            "Yes" if dkim.get("has_dkim") else "No",
+            total,
+            "; ".join(entry.get("all_issues") or []),
+            spf.get("spf_record") or "",
+            dmarc.get("dmarc_record") or "",
+            ", ".join(dkim.get("selectors_found") or []),
+        ])
+
+    logger.info(f"  DNS Checks: {max(ws.max_row - 1, 0)} domain(s), "
+                f"{with_issues} with findings")
+
+
+def _add_dorks_sheet(wb, dorks, logger):
+    """Append stage 9's generated Google dork queries as a 'Dorks' sheet."""
+    ws = wb.create_sheet("Dorks")
+    ws.append(["Google Dork Query"])
+    for query in dorks:
+        if query:
+            ws.append([query])
+    logger.info(f"  Dorks: {max(ws.max_row - 1, 0)} query(ies)")
+
+
 def _write_report(xlsx_path, tcp_xml, ip_hostname_map, logger, *,
                   masscan_tcp=None, web_results=None, fallback_ports=None,
-                  udp_xml=None, masscan_udp=None):
+                  udp_xml=None, masscan_udp=None, dns_checks=None, dorks=None):
     """Build the unified workbook: TCP Hosts/Services/Summary (+ web), then a
-    UDP Services sheet when a UDP scan ran. web_results None omits web columns."""
+    UDP Services sheet when a UDP scan ran, then stage 9's 'DNS Checks' and
+    'Dorks' sheets when present. web_results None omits web columns."""
     from openpyxl import Workbook
     from openpyxl.styles import Font
     from openpyxl.utils import get_column_letter
@@ -323,6 +374,14 @@ def _write_report(xlsx_path, tcp_xml, ip_hostname_map, logger, *,
             masscan_ports=masscan_udp, web_results=None, fallback_ports=None,
             hosts_title=None, services_title="UDP Services", summary_title=None,
         )
+
+    # Stage 9 extras: fold the DNS email-auth posture and dork queries into the
+    # same workbook so the report is the single deliverable. Each is added only
+    # when s9 produced it (empty/absent -> no sheet).
+    if dns_checks:
+        _add_dns_checks_sheet(wb, dns_checks, logger)
+    if dorks:
+        _add_dorks_sheet(wb, dorks, logger)
 
     if len(wb.worksheets) > 1:
         wb.remove(default)
@@ -382,12 +441,24 @@ def run(run_dir: Path, config: dict) -> bool:
         web_results = {}
         logger.info("No gowitness db found; web columns will be blank")
 
+    # Stage 9 extras (optional): DNS email-auth posture + generated dork queries.
+    s9_dir = run_dir / "s9_extras"
+    dns_checks = _load_if(s9_dir / "dns_security.json") or []
+    dorks_file = s9_dir / "dorks.txt"
+    dorks = read_lines(dorks_file) if dorks_file.exists() else []
+    if dns_checks or dorks:
+        logger.info(f"Loaded stage 9 extras: {len(dns_checks)} DNS check(s), "
+                    f"{len(dorks)} dork(s)")
+    else:
+        logger.info("No stage 9 extras found; DNS Checks / Dorks sheets omitted")
+
     report_path = run_dir / "report.xlsx"
     _write_report(
         str(report_path), str(tcp_xml) if tcp_xml.exists() else None,
         ip_hostname_map, logger,
         masscan_tcp=masscan_tcp, web_results=web_results, fallback_ports=fallback_ports,
         udp_xml=str(udp_xml) if udp_xml.exists() else None, masscan_udp=masscan_udp,
+        dns_checks=dns_checks, dorks=dorks,
     )
     return True
 
