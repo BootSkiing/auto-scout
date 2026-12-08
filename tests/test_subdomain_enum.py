@@ -106,6 +106,50 @@ def test_under_apex_carveout_protects_self_hosted_ns():
     assert "www.target.com" not in removed             # ordinary subdomain kept
 
 
+def test_group_by_registrable_handles_multilabel_suffix():
+    # The com.cn regression: names under example.com.cn must group under
+    # example.com.cn (an input apex), NOT the public suffix com.cn.
+    apexes = {"example.com.cn", "aboutexample.com.cn", "example.com"}
+    subs = [
+        "www.example.com.cn", "autodiscover.example.com.cn", "example.com.cn",
+        "_dmarc.aboutexample.com.cn", "www.example.com",
+    ]
+    grouped = s6._group_by_registrable(subs, apexes)
+    assert "com.cn" not in grouped, grouped
+    assert set(grouped["example.com.cn"]) == {
+        "www.example.com.cn", "autodiscover.example.com.cn", "example.com.cn"}, grouped
+    assert grouped["aboutexample.com.cn"] == ["_dmarc.aboutexample.com.cn"], grouped
+    assert grouped["example.com"] == ["www.example.com"], grouped
+
+
+def test_group_by_registrable_longest_apex_wins():
+    # Both an apex and a sub-apex are inputs -> most specific registrable wins.
+    apexes = {"example.com", "corp.example.com"}
+    grouped = s6._group_by_registrable(
+        ["a.corp.example.com", "b.example.com"], apexes)
+    assert grouped["corp.example.com"] == ["a.corp.example.com"], grouped
+    assert grouped["example.com"] == ["b.example.com"], grouped
+
+
+def test_group_by_registrable_fallback_when_no_apex_matches():
+    # A name under no input apex falls back to last-two-labels (not dropped),
+    # and case/trailing dot are normalised.
+    grouped = s6._group_by_registrable(["Mail.Partner.NET.", "x"], apexes=set())
+    assert grouped["partner.net"] == ["Mail.Partner.NET."], grouped
+    assert grouped["x"] == ["x"], grouped
+
+
+def test_group_by_registrable_fallback_is_suffix_aware():
+    # No apex match, but the name sits under a multi-label public suffix -> the
+    # fallback must yield <label>.<suffix>, not the bare suffix (the com.hk/co.uk
+    # residue of the com.cn bug). tdameritrade.com.hk was not an input apex here.
+    grouped = s6._group_by_registrable(
+        ["www.tdameritrade.com.hk", "imap.123-reg.co.uk"], apexes=set())
+    assert "com.hk" not in grouped and "co.uk" not in grouped, grouped
+    assert grouped["tdameritrade.com.hk"] == ["www.tdameritrade.com.hk"], grouped
+    assert grouped["123-reg.co.uk"] == ["imap.123-reg.co.uk"], grouped
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

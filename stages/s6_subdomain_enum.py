@@ -160,6 +160,59 @@ def _collect_nameservers(output_dir: Path, logger) -> set[str]:
     return nameservers
 
 
+# Common multi-label public suffixes, used only by the fallback below (when a
+# name matched no input apex) so a ccTLD suffix like co.uk / com.hk still yields
+# <label>.<suffix> rather than the bare suffix. Not exhaustive -- the input-apex
+# match is the primary, authoritative path; this just keeps the residual case
+# from recreating the public-suffix grouping bug. Add entries as needed.
+_MULTI_LABEL_SUFFIXES = frozenset({
+    "co.uk", "org.uk", "me.uk", "gov.uk", "ac.uk", "ltd.uk", "plc.uk",
+    "com.au", "net.au", "org.au",
+    "co.jp", "or.jp", "ne.jp", "co.kr", "co.in", "co.za", "co.nz",
+    "com.cn", "net.cn", "org.cn", "gov.cn",
+    "com.hk", "org.hk", "com.tw", "com.sg", "com.my", "com.br", "com.mx",
+})
+
+
+def _group_by_registrable(subdomains: list[str], apexes: set[str]) -> dict[str, list[str]]:
+    """Group each subdomain under the registrable domain it descends from.
+
+    The bbot targets (`apexes`, from s5's domains_final) ARE the registrable
+    domains, so a subdomain's parent is the longest input apex it equals or ends
+    under. This is correct for multi-label public suffixes -- e.g.
+    www.example.com.cn groups under example.com.cn, not com.cn -- where a naive
+    last-two-labels split picks the public suffix instead of the real domain.
+
+    A name under no input apex (rare for in-scope data, e.g. a CNAME target that
+    slipped the scope filter) falls back to its last two labels -- or last three
+    when those last two form a known multi-label public suffix (co.uk, com.hk,
+    ...) -- rather than being dropped or grouped under the bare suffix.
+    """
+    by_parent: dict[str, list[str]] = {}
+    for sub in subdomains:
+        h = sub.strip().lower().rstrip(".")
+        if not h:
+            continue
+        parts = h.split(".")
+        parent = None
+        # Longest matching apex = most specific registrable domain. Walk from the
+        # full name inward, dropping one leftmost label at a time.
+        for i in range(len(parts)):
+            candidate = ".".join(parts[i:])
+            if candidate in apexes:
+                parent = candidate
+                break
+        if parent is None:
+            if len(parts) >= 3 and ".".join(parts[-2:]) in _MULTI_LABEL_SUFFIXES:
+                parent = ".".join(parts[-3:])
+            elif len(parts) >= 2:
+                parent = ".".join(parts[-2:])
+            else:
+                parent = h
+        by_parent.setdefault(parent, []).append(sub)
+    return by_parent
+
+
 def run(run_dir: Path, config: dict) -> bool:
     logger = setup_logging(run_dir, "s6_subdomains")
     stage_dir = get_stage_dir(run_dir, "s6_subdomains")
@@ -274,14 +327,10 @@ def run(run_dir: Path, config: dict) -> bool:
 
     write_lines(output_file, all_subdomains)
 
-    # Also write subdomains grouped by parent domain
-    by_parent = {}
-    for sub in all_subdomains:
-        parts = sub.split(".")
-        if len(parts) >= 2:
-            parent = ".".join(parts[-2:])
-            by_parent.setdefault(parent, []).append(sub)
-
+    # Also write subdomains grouped by the registrable domain they descend from.
+    # Keyed on the input apexes (the bbot targets) so a multi-label public suffix
+    # like *.com.cn groups under e.g. example.com.cn, not com.cn.
+    by_parent = _group_by_registrable(all_subdomains, apexes)
     save_json(stage_dir / "subdomains_by_domain.json", by_parent)
 
     return True
